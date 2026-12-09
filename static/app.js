@@ -1280,7 +1280,7 @@
         project: {
           // 统一构建 .paper / 模板 / 草稿共用的工程快照
           buildSnapshot: function (opts = {}) {
-	            App.batch.captureActive();
+	            if (!opts.skipCapture) App.batch.captureActive();
             const settings = App.paper.getSettings();
             const fitLabelEl = document.getElementById("fitLabelSize");
             if (fitLabelEl) {
@@ -1300,7 +1300,9 @@
             }
 
             let canvasData;
-	            if (App.batch.state.templateData) {
+	            if (opts.canvasData) {
+	              canvasData = opts.canvasData;
+	            } else if (App.batch.state.templateData) {
 	              canvasData = App.batch._clone(App.batch.state.templateData);
 	            } else if (App.state.paperType === "label" && App.state.label.mode === "preview") {
               canvasData = typeof App.state.label.designContent === "string" ? JSON.parse(App.state.label.designContent) : App.state.label.designContent;
@@ -1331,6 +1333,16 @@
                 : null;
             }
 
+            // 冻结数据源（历史记录恢复）再次保存/自动存草稿时保留数据行
+            let frozenData = null;
+            if (App.state.dataSource && App.state.dataSource.frozen) {
+              try {
+                frozenData = App.printHistory._collectFrozenData();
+              } catch (e) {
+                frozenData = null;
+              }
+            }
+
             return {
 	              version: "4.3",
               timestamp: new Date().toISOString(),
@@ -1342,7 +1354,8 @@
               }),
               canvasData,
               dataSource,
-	              batch: App.batch.state.templateData ? App.batch.serializeState() : null,
+              ...(frozenData ? { frozenData } : {}),
+	              batch: opts.includeBatch === false ? null : App.batch.state.templateData ? App.batch.serializeState() : null,
             };
           },
         },
@@ -1478,6 +1491,10 @@
           _sheetRows: function (sheetName) {
             const ds = App.state.dataSource;
             const sheet = sheetName || ds.currentSheet;
+            // 历史记录恢复的冻结数据没有 workbook，行数据直接来自缓存
+            if (App.dataSource._sheetCache && Array.isArray(App.dataSource._sheetCache[sheet])) {
+              return App.dataSource._sheetCache[sheet];
+            }
             if (sheet === ds.currentSheet && Array.isArray(ds.data)) return ds.data;
             if (!ds.workbook || !ds.workbook.Sheets[sheet]) return [];
             if (!App.dataSource._sheetCache) App.dataSource._sheetCache = {};
@@ -2984,26 +3001,319 @@
           // 分页输出时按页采集内容索引，避免整批内容只索引到输出前停留的那一页
           _capture: null,
           startCapture: function () {
-            this._capture = { parts: [], seen: new Set() };
+            this._capture = { parts: [], seen: new Set(), frozen: null, frozenDone: false };
           },
-          captureCurrentCanvas: function () {
+          captureCurrentCanvas: async function () {
             if (!this._capture || !App.canvas) return;
             try {
               this._collectParts(App.canvas.getObjects(), true, this._capture.parts, this._capture.seen);
             } catch (e) {
               console.warn("采集页面内容索引失败", e);
             }
+            // 每批输出只采集一次冻结快照：有数据行时覆盖整批页面，没有数据行时才冻结第一页
+            if (this._capture.frozenDone) return;
+            this._capture.frozenDone = true;
+            try {
+              this._capture.frozen = await this._captureFrozenSnapshot();
+            } catch (e) {
+              console.warn("冻结打印页内容失败", e);
+              this._capture.frozen = null;
+            }
           },
-          // 采集结束：把整批内容写回该条记录；id 为空（失败或异常）时只清理缓冲
+          // 历史记录保存“本次输出实际使用的数据行 + 设计/绑定”：恢复与重做都按冻结数据重新渲染，
+          // 既能还原多页输出，也不会在恢复时读取外部文件或把变量刷新成新数据。
+          // 没有数据源行时（纯动态日期、序号等）退回“冻结第一页取值”的方式。
+          _captureFrozenSnapshot: async function () {
+            const usesDataRows = !!App.batch.state.templateData || this._hasLiveDynamicContent();
+            const frozenData = usesDataRows ? this._collectFrozenData() : null;
+            if (frozenData) {
+              const designSnapshot = App.project.buildSnapshot({
+                includeDataSource: false,
+                includeBatch: true,
+                skipCapture: true,
+                thumbnailMultiplier: this.thumbnailMultiplier,
+              });
+              designSnapshot.frozenData = frozenData;
+              designSnapshot.dataSource = frozenData.imgDirId
+                ? {
+                    fileName: frozenData.fileName,
+                    currentSheet: frozenData.currentSheet,
+                    imgDirId: frozenData.imgDirId,
+                    identityField: frozenData.identityField,
+                    frozen: true,
+                  }
+                : null;
+              designSnapshot.frozenFromHistory = true;
+              const size = this._snapshotBytes(designSnapshot);
+              if (size > 0 && size <= this.maxItemBytes) return designSnapshot;
+              // 数据行体积过大时退回冻结第一页，至少保证记录可重放
+            }
+
+            const isLabelPreview = App.state.paperType === "label" && App.state.label.mode === "preview";
+            const canvasData = isLabelPreview ? this._frozenLabelCanvasData() : this._frozenCanvasData();
+            if (!canvasData || !this._hasDynamicContent(canvasData.objects)) return null;
+            await this._embedBlobImages(canvasData);
+            (canvasData.objects || []).forEach((obj) => this._freezeObject(obj));
+            if (
+              canvasData.backgroundImage &&
+              typeof canvasData.backgroundImage.src === "string" &&
+              canvasData.backgroundImage.src.startsWith("blob:")
+            ) {
+              canvasData.backgroundImage.src = "";
+            }
+            const snapshot = App.project.buildSnapshot({
+              canvasData,
+              includeDataSource: false,
+              includeBatch: false,
+              skipCapture: true,
+              thumbnailMultiplier: this.thumbnailMultiplier,
+            });
+            snapshot.frozenFromHistory = true;
+            return snapshot;
+          },
+          // 采集本次输出实际使用到的数据行（按画布绑定到的表收集），供历史记录独立重放
+          _collectFrozenData: function () {
+            const ds = App.state.dataSource;
+            if (!ds || !ds.isActive) return null;
+            const currentRows = Array.isArray(ds.data) ? ds.data : [];
+            if (!currentRows.length) return null;
+            const used = {};
+            const remember = (name) => {
+              if (!name || used[name]) return;
+              let rows = null;
+              if (App.dataSource._sheetCache && Array.isArray(App.dataSource._sheetCache[name])) {
+                rows = App.dataSource._sheetCache[name];
+              } else if (name === ds.currentSheet) {
+                rows = currentRows;
+              } else if (ds.workbook && ds.workbook.Sheets && ds.workbook.Sheets[name]) {
+                try {
+                  rows = XLSX.utils.sheet_to_json(ds.workbook.Sheets[name], { raw: false, dateNF: "yyyy-mm-dd", defval: "" });
+                } catch (e) {
+                  rows = null;
+                }
+              }
+              if (rows) used[name] = rows;
+            };
+            remember(ds.currentSheet);
+            const visit = (obj) => {
+              if (!obj || typeof obj !== "object") return;
+              if (obj.dataBinding && obj.dataBinding.type === "variable" && obj.dataBinding.sheet) remember(obj.dataBinding.sheet);
+              if (obj.isTable && obj.tableData && Array.isArray(obj.tableData.cells)) {
+                obj.tableData.cells.forEach((row) =>
+                  (row || []).forEach((cell) => {
+                    if (cell && cell.dataBinding && cell.dataBinding.sheet) remember(cell.dataBinding.sheet);
+                  }),
+                );
+              }
+              (obj._objects || obj.objects || []).forEach(visit);
+            };
+            App.canvas.getObjects().forEach(visit);
+            const sheets = {};
+            Object.keys(used).forEach((name) => {
+              try {
+                sheets[name] = JSON.parse(JSON.stringify(used[name]));
+              } catch (e) {
+                sheets[name] = used[name];
+              }
+            });
+            if (!sheets[ds.currentSheet]) {
+              try {
+                sheets[ds.currentSheet] = JSON.parse(JSON.stringify(currentRows));
+              } catch (e) {
+                sheets[ds.currentSheet] = currentRows;
+              }
+            }
+            const rows = sheets[ds.currentSheet] || currentRows;
+            return {
+              fileName: ds.fileName || "",
+              currentSheet: ds.currentSheet || "",
+              sheetNames: Array.isArray(ds.sheetNames) && ds.sheetNames.length ? ds.sheetNames.slice() : [ds.currentSheet].filter(Boolean),
+              headers: Array.isArray(ds.headers) && ds.headers.length ? ds.headers.slice() : Object.keys(rows[0] || {}),
+              sheets,
+              copyField: ds.copyField || "",
+              printRows: Array.isArray(ds.printRows) && ds.printRows.length ? ds.printRows.slice() : null,
+              identityField: ds.identityField || "",
+              imgDirId: ds.imgDirId || "",
+            };
+          },
+          // 画布上是否存在需要按数据行刷新的对象（实时对象）
+          _hasLiveDynamicContent: function () {
+            const check = (obj) => {
+              if (!obj) return false;
+              if (obj.dataBinding || obj.isDynamicDate || obj.isDynamicPageNum || obj.isSerialNumber) return true;
+              if (obj.isTable && obj.tableData && Array.isArray(obj.tableData.cells)) {
+                if (obj.tableData.cells.some((row) => (row || []).some((cell) => cell && cell.dataBinding))) return true;
+              }
+              const children = typeof obj.getObjects === "function" ? obj.getObjects() : obj._objects || obj.objects;
+              return (children || []).some(check);
+            };
+            return App.canvas.getObjects().some(check);
+          },
+          _snapshotBytes: function (value) {
+            try {
+              return new TextEncoder().encode(JSON.stringify(value)).length;
+            } catch (e) {
+              return 0;
+            }
+          },
+          _frozenCanvasData: function () {
+            const json = App.canvas.toJSON(CUSTOM_PROPS);
+            json.objects = (json.objects || []).filter((obj) => !obj.isGrid);
+            return json;
+          },
+          // 标签预览的输出页是整张标签纸；历史记录改为保留单个标签的设计，
+          // 并按模板对象 id 取回第 1 页的实际取值写回设计稿。
+          _frozenLabelCanvasData: function () {
+            const design = App.state.label.designContent;
+            if (!design) return null;
+            let json;
+            try {
+              json = typeof design === "string" ? JSON.parse(design) : JSON.parse(JSON.stringify(design));
+            } catch (e) {
+              return null;
+            }
+            const liveById = new Map();
+            App.canvas.getObjects().forEach((obj) => {
+              if (obj.isGrid) return;
+              const id = obj.templateObjectId || obj.id;
+              if (id && !liveById.has(id)) liveById.set(id, obj);
+            });
+            (json.objects || []).forEach((obj) => {
+              const live = liveById.get(obj.id);
+              if (!live) return;
+              if (live.rawContent !== undefined && live.rawContent !== null) obj.rawContent = live.rawContent;
+              if (typeof live.text === "string") obj.text = live.text;
+              if (obj.isBarcode && obj.barcodeConfig && live.barcodeConfig) obj.barcodeConfig.text = live.barcodeConfig.text;
+              if (obj.isTable && obj.tableData && live.tableData && Array.isArray(obj.tableData.cells) && Array.isArray(live.tableData.cells)) {
+                obj.tableData.cells.forEach((row, rowIndex) => {
+                  (row || []).forEach((cell, colIndex) => {
+                    const liveCell = live.tableData.cells[rowIndex] && live.tableData.cells[rowIndex][colIndex];
+                    if (cell && liveCell && liveCell.text !== undefined) cell.text = liveCell.text;
+                  });
+                });
+              }
+              if (obj.type === "image" && typeof live.src === "string" && live.src) obj.src = live.src;
+            });
+            return json;
+          },
+          _hasDynamicContent: function (objects) {
+            const hasDynamic = (obj) => {
+              if (!obj || typeof obj !== "object") return false;
+              if (obj.dataBinding || obj.isDynamicDate || obj.isDynamicPageNum || obj.isSerialNumber) return true;
+              if (obj.isTable && obj.tableData && Array.isArray(obj.tableData.cells)) {
+                if (obj.tableData.cells.some((row) => (row || []).some((cell) => cell && cell.dataBinding))) return true;
+              }
+              return (obj.objects || []).some(hasDynamic);
+            };
+            return (objects || []).some(hasDynamic);
+          },
+          // 冻结单个对象的数据绑定：保留输出时的取值，移除此后会再次刷新的配置
+          _freezeObject: function (obj) {
+            if (!obj || typeof obj !== "object") return;
+            if (obj.type === "image" && typeof obj.src === "string" && obj.src.startsWith("blob:")) obj.src = "";
+            if (obj.dataBinding) {
+              if (obj.rawContent === undefined || obj.rawContent === null) {
+                if (typeof obj.text === "string") obj.rawContent = obj.text;
+              }
+              delete obj.dataBinding;
+            }
+            if (obj.isDynamicDate) {
+              delete obj.isDynamicDate;
+              delete obj.dateConfig;
+            }
+            if (obj.isDynamicPageNum) {
+              delete obj.isDynamicPageNum;
+              delete obj.pageConfig;
+            }
+            if (obj.isSerialNumber) {
+              delete obj.isSerialNumber;
+              delete obj.serialConfig;
+            }
+            if (obj.isTable && obj.tableData && Array.isArray(obj.tableData.cells)) {
+              obj.tableData.cells.forEach((row) => {
+                (row || []).forEach((cell) => {
+                  if (!cell || !cell.dataBinding) return;
+                  if (cell.text === undefined && cell.rawContent !== undefined) cell.text = cell.rawContent;
+                  delete cell.dataBinding;
+                });
+              });
+            }
+            (obj.objects || []).forEach((child) => this._freezeObject(child));
+          },
+          // 绑定图片的地址是本次会话的 blob URL，转成 data URL 才能脱离数据源独立重放
+          _embedBlobImages: async function (canvasData) {
+            const tasks = [];
+            const walk = (obj) => {
+              if (!obj || typeof obj !== "object") return;
+              if (obj.type === "image" && typeof obj.src === "string" && obj.src.startsWith("blob:")) {
+                const target = obj;
+                tasks.push(
+                  this._blobToDataUrl(target.src).then((url) => {
+                    if (url) target.src = url;
+                  }),
+                );
+              }
+              (obj.objects || []).forEach(walk);
+            };
+            (canvasData.objects || []).forEach(walk);
+            if (!tasks.length) return;
+            await Promise.all(tasks);
+          },
+          _blobToDataUrl: async function (url) {
+            try {
+              const response = await fetch(url);
+              const blob = await response.blob();
+              if (!blob || !blob.size) return "";
+              return await new Promise((resolve) => {
+                const reader = new FileReader();
+                reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+                reader.onerror = () => resolve("");
+                reader.readAsDataURL(blob);
+              });
+            } catch (e) {
+              return "";
+            }
+          },
+          // 采集结束：把整批内容与冻结页面写回该条记录；id 为空（失败或异常）时只清理缓冲
           endCapture: async function (id) {
             const capture = this._capture;
             this._capture = null;
             const text = capture ? this._joinParts(capture.parts) : "";
-            if (!id || !text) return;
+            const frozen = capture ? capture.frozen : null;
+            if (!id || (!text && !frozen)) return;
             await this._queue(async () => {
               const item = this._list.find((r) => r.id === id);
-              if (!item || item.status === "failed" || item.text === text) return;
-              item.text = text;
+              if (!item || item.status === "failed") return;
+              let changed = false;
+              if (text && item.text !== text) {
+                item.text = text;
+                changed = true;
+              }
+              if (frozen) {
+                let size = 0;
+                try {
+                  size = new TextEncoder().encode(JSON.stringify(frozen)).length;
+                } catch (e) {
+                  size = 0;
+                }
+                const thumbnail = typeof frozen.thumbnail === "string" ? frozen.thumbnail : "";
+                if (thumbnail) item.thumbnail = thumbnail;
+                if (size > 0 && size <= this.maxItemBytes) {
+                  item.data = frozen;
+                  item.size = size;
+                  item.stripped = false;
+                  item.oversize = false;
+                } else if (size > this.maxItemBytes) {
+                  // 冻结快照过大时仍保留缩略图与内容索引，只是不能再重放
+                  item.data = null;
+                  item.size = 0;
+                  item.oversize = true;
+                }
+                item.frozen = true;
+                changed = true;
+              }
+              if (!changed) return;
+              this._trim();
               await this._persist();
               this.render();
             });
@@ -3393,6 +3703,15 @@
               dsLine.textContent = `数据源：${m.dataSource.fileName}${m.dataSource.sheet ? " / " + m.dataSource.sheet : ""}（${m.dataSource.rows} 条）`;
               info.appendChild(dsLine);
             }
+            if (item.frozen) {
+              const frozenLine = document.createElement("div");
+              frozenLine.className = "truncate text-[10px] text-emerald-600";
+              frozenLine.textContent =
+                item.data && item.data.frozenData
+                  ? "本次输出的数据行已冻结：恢复 / 重做不再读取外部文件"
+                  : "变量内容已冻结：按输出时的取值保存，不再随数据源刷新";
+              info.appendChild(frozenLine);
+            }
             if (item.error) {
               const errLine = document.createElement("div");
               errLine.className = "truncate text-[10px] text-red-500";
@@ -3418,14 +3737,23 @@
             replayBtn.className =
               "px-1.5 py-1 rounded text-[11px] font-medium " +
               (item.data ? "text-red-600 bg-red-50 hover:bg-red-100" : "text-slate-300 cursor-not-allowed");
+            const frozenRecord = !!item.frozen || !!(item.data && item.data.frozenFromHistory);
             replayBtn.textContent = "重做";
-            replayBtn.title = item.data ? `恢复该设计并${kindInfo.label}` : "该记录的快照已被清理，无法重新输出";
+            replayBtn.title = item.data
+              ? frozenRecord
+                ? `按记录中冻结的实际输出内容${kindInfo.label}（不再刷新数据源）`
+                : `恢复该设计并${kindInfo.label}`
+              : "该记录的快照已被清理，无法重新输出";
             replayBtn.disabled = !item.data;
             replayBtn.onclick = () => this.replay(index);
 
             const restoreBtn = document.createElement("button");
             restoreBtn.className = "p-1 rounded text-slate-400 hover:text-slate-700 hover:bg-gray-100 transition disabled:opacity-40 disabled:cursor-not-allowed";
-            restoreBtn.title = item.data ? "恢复该设计到画布（不输出）" : "该记录的快照已被清理，无法恢复";
+            restoreBtn.title = item.data
+              ? frozenRecord
+                ? "恢复记录中冻结的实际输出内容到画布（不输出、不刷新数据源）"
+                : "恢复该设计到画布（不输出）"
+              : "该记录的快照已被清理，无法恢复";
             restoreBtn.innerHTML = '<i class="ph ph-arrow-counter-clockwise text-xs"></i>';
             restoreBtn.disabled = !item.data;
             restoreBtn.onclick = () => this.restore(index);
@@ -3830,6 +4158,7 @@
               s.workbook = workbook;
               s.sheetNames = validSheetNames;
               s.isActive = true;
+              s.frozen = false;
               this._sheetCache = {};
               if (!s.currentSheet || !s.sheetNames.includes(s.currentSheet)) {
                 s.currentSheet = s.sheetNames[0];
@@ -4356,6 +4685,8 @@
             if (this._virtualEnabled()) {
               return this._virtualTotal();
             }
+            // 历史记录恢复的冻结数据没有 workbook，直接按冻结行数计页
+            if (s.isActive && s.frozen && Array.isArray(s.data) && s.data.length > 0) return s.data.length;
 	            if (App.batch.state.templateData && !(App.state.paperType === "label" && App.state.label.mode === "design")) {
 	              if (s.isActive && s.data.length > 0) return s.data.length;
 	              const templateSerialCount = (App.batch.state.templateData.objects || []).reduce(
@@ -5027,6 +5358,44 @@
               console.error("DB Error", e);
 	            this.close({ preserveCopyField: true, preserveBatch: true });
             }
+          },
+          // 用历史记录里冻结的数据行替代外部文件：不读文件、不自动刷新，页数与内容与输出时一致
+          loadFrozen: function (frozen) {
+            if (!frozen) return false;
+            this.cancelBindingRefresh();
+            const sheets = frozen.sheets && typeof frozen.sheets === "object" ? frozen.sheets : {};
+            const fallbackSheet = Array.isArray(frozen.sheetNames) && frozen.sheetNames.length ? frozen.sheetNames[0] : "";
+            const sheet = frozen.currentSheet || fallbackSheet;
+            const rows = Array.isArray(sheets[sheet]) ? sheets[sheet] : Array.isArray(frozen.data) ? frozen.data : [];
+            App.state.dataSource = {
+              fileHandle: null,
+              fileHandleId: "",
+              fileName: frozen.fileName || "",
+              workbook: null,
+              sheetNames: Array.isArray(frozen.sheetNames) && frozen.sheetNames.length ? frozen.sheetNames.slice() : [sheet].filter(Boolean),
+              currentSheet: sheet,
+              data: rows,
+              headers: Array.isArray(frozen.headers) && frozen.headers.length ? frozen.headers.slice() : Object.keys(rows[0] || {}),
+              isActive: true,
+              copyField: frozen.copyField || "",
+              identityField: frozen.identityField || "",
+              printRows: Array.isArray(frozen.printRows) && frozen.printRows.length ? frozen.printRows.slice() : null,
+              imgDirHandle: null,
+              imgDirId: frozen.imgDirId || null,
+              isRequestingPerm: false,
+              imgDirCache: {},
+              frozen: true,
+              lastModified: 0,
+            };
+            this._sheetCache = {};
+            Object.keys(sheets).forEach((name) => {
+              if (Array.isArray(sheets[name])) this._sheetCache[name] = sheets[name];
+            });
+            if (!this._sheetCache[sheet]) this._sheetCache[sheet] = rows;
+            this._invalidateVirtual();
+            this.updateUI();
+            this.updateNavUI();
+            return true;
           },
           selectImageDir: async function () {
             const act = App.canvas.getActiveObject();
@@ -11805,7 +12174,7 @@
                 }
 
                 // 该页渲染完成后立刻采集内容索引，整批输出都能被检索到
-                App.printHistory.captureCurrentCanvas();
+                await App.printHistory.captureCurrentCanvas();
 
                 const result = await cb(i, pageIndices.length, { w, h });
                 if (result !== undefined) results.push(result);
@@ -12149,15 +12518,20 @@
 
 	              App.batch.loadState(data.batch);
 	              App.state.currentDataIndex = data.batch?.activePageIndex || 0;
-	              App.dataSource.syncFromProject(data.dataSource);
-              if (data.dataSource && data.dataSource.imgDirId) {
-                App.dataSource.restoreImageDir(data.dataSource.imgDirId);
+	              if (data.frozenData) {
+	                App.dataSource.loadFrozen(data.frozenData);
+	              } else {
+	                App.dataSource.syncFromProject(data.dataSource);
+	              }
+              const imgDirId = (data.frozenData && data.frozenData.imgDirId) || (data.dataSource && data.dataSource.imgDirId);
+              if (imgDirId) {
+                App.dataSource.restoreImageDir(imgDirId);
               }
               App.paper.changeType(document.getElementById("paperType").value || "ruled", false);
               App.paper.updateSize();
               App.paper._suspendRender = false;
               App.canvas.clear();
-              const done = () => {
+              const done = async () => {
                 if (App.state.paperType === "label") {
                   App.state.label.mode = "design";
                   App.state.label.designContent = null;
@@ -12199,6 +12573,14 @@
                   Promise.all([...fontFamilies].map((f) => App.fontManager.ensureBundledFont(f))).then(() =>
                     App.canvas.requestRenderAll(),
                   );
+                }
+                // 冻结数据记录恢复后直接展示当前页的实际内容（不读取外部文件）
+                if (data.frozenData && App.state.dataSource.isActive && App.state.paperType !== "label") {
+                  try {
+                    await App.dataSource.renderPage(App.state.currentDataIndex || 0);
+                  } catch (e) {
+                    console.warn("恢复冻结数据失败", e);
+                  }
                 }
                 App.history.reset();
                 App.state.hasUnsavedChanges = !!opts.markUnsaved;
