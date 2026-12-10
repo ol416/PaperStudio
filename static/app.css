@@ -74,15 +74,14 @@
         padding: 0;
         border: 0;
         background: transparent;
-        display: flex;
         align-items: center;
         justify-content: center;
         overscroll-behavior: contain;
       }
 
-      /* display:flex 会盖掉 UA 的 dialog:not([open]) 规则，必须显式补回 */
-      dialog.paper-dialog:not([open]) {
-        display: none;
+      /* 只在打开时改成 flex，不覆盖 UA 的关闭态 display:none */
+      dialog.paper-dialog[open] {
+        display: flex;
       }
 
       dialog.paper-dialog::backdrop {
@@ -140,28 +139,22 @@
         color: #000;
       }
 
-      /* 下拉菜单 */
-      .dropdown:hover .dropdown-menu {
-        display: block;
-      }
-
+      /* 下拉菜单：popover 承载（top layer + light dismiss），位置由 App.ui.initDropdownMenus() 计算 */
       .dropdown-menu {
-        display: none;
-        position: absolute;
+        position: fixed;
+        inset: auto;
+        margin: 0;
+        max-width: calc(100vw - 16px);
         background-color: white;
         box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);
         border: 1px solid #e5e7eb;
         border-radius: 0.5rem;
-        z-index: 50;
         padding: 0.5rem;
-        top: 100%;
-        left: 0;
         width: 120px;
+        overscroll-behavior: contain;
       }
 
       .dropdown-menu.export-menu {
-        left: auto;
-        right: 0;
         width: 190px;
         padding: 0.4rem;
       }
@@ -216,15 +209,6 @@
       .print-history-list {
         max-height: 340px;
         overflow-y: auto;
-      }
-
-      /* 导出按钮：主按钮单击打印，箭头按钮点击展开导出菜单（不使用 hover） */
-      .dropdown.export-dropdown:hover > .dropdown-menu {
-        display: none;
-      }
-
-      .dropdown.export-dropdown.open > .dropdown-menu {
-        display: block;
       }
 
       /* 表格编辑器 */
@@ -413,7 +397,9 @@
         width: 100%;
         height: 28px;
         padding: 0 6px;
+        font-family: inherit;
         font-size: 12px;
+        text-align: left;
         border: 1px solid #d1d5db;
         border-radius: 4px;
         background: #f9fafb;
@@ -423,6 +409,11 @@
         transition: border-color 0.15s;
         box-sizing: border-box;
         gap: 4px;
+      }
+
+      .font-select-trigger:focus-visible {
+        outline: 2px solid #e11d48;
+        outline-offset: 1px;
       }
 
       .font-select-trigger:hover {
@@ -518,6 +509,12 @@
 
       .font-select-option:hover {
         background: #f1f5f9;
+      }
+
+      .font-select-option.active {
+        background: #f1f5f9;
+        outline: 2px solid #fca5a5;
+        outline-offset: -2px;
       }
 
       .font-select-option.selected {

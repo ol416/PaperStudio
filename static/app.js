@@ -254,7 +254,16 @@
         pt2px: (pt) => Math.round(pt * CONFIG.PT_TO_PX),
         px2pt: (px) => Math.round(px / CONFIG.PT_TO_PX),
 
-        generateUniqueId: () => `handle_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
+        generateUniqueId: () => `handle_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`,
+
+        // 把任意值转成可安全拼进 HTML 的文本
+        escapeHtml: (value) =>
+          String(value ?? "")
+            .replaceAll("&", "&amp;")
+            .replaceAll("<", "&lt;")
+            .replaceAll(">", "&gt;")
+            .replaceAll('"', "&quot;")
+            .replaceAll("'", "&#39;"),
 
         toast: (text, type = "info") => {
           const bg = type === "error" ? "linear-gradient(to right, #ff5f6d, #ffc371)" : type === "success" ? "linear-gradient(to right, #00b09b, #96c93d)" : "#333";
@@ -924,6 +933,7 @@
           this.templates.init();
           this.events.initHotkeys();
           this.events.initEvents();
+          this.ui.initDropdownMenus();
           if ("queryLocalFonts" in window) setTimeout(() => this.loadLocalFonts(), 1000);
         },
 
@@ -2637,22 +2647,33 @@
             this._pendingList.forEach((draft, index) => {
               const timeText = draft.timestamp ? new Date(draft.timestamp).toLocaleString() : "未知时间";
               const count = draft.canvasData && draft.canvasData.objects ? draft.canvasData.objects.length : 0;
-              const thumb = draft.thumbnail && String(draft.thumbnail).startsWith("data:image/")
-                ? `<img src="${draft.thumbnail}" alt="" class="h-10 w-10 rounded object-contain border border-gray-200 bg-white shrink-0" />`
-                : "";
               const row = document.createElement("div");
               row.className = "flex items-center gap-2 rounded-lg border border-gray-100 bg-white p-2";
-              row.innerHTML = `
-                ${thumb}
-                <div class="flex-1 min-w-0 text-[11px] text-slate-500">
-                  <div class="truncate font-medium text-slate-700">${timeText}</div>
-                  <div>${count} 个对象</div>
-                </div>
-                <button onclick="App.draft.restore(${index})" class="shrink-0 px-2 py-1 rounded bg-red-50 text-red-600 hover:bg-red-100 text-xs font-medium">恢复</button>
-                <button onclick="App.draft.remove(${index})" class="shrink-0 p-1 rounded text-slate-400 hover:text-red-600 hover:bg-red-50 transition" title="删除此草稿">
-                  <i class="ph ph-trash"></i>
-                </button>
-              `;
+              if (draft.thumbnail && String(draft.thumbnail).startsWith("data:image/")) {
+                const thumb = document.createElement("img");
+                thumb.src = draft.thumbnail;
+                thumb.alt = "";
+                thumb.className = "h-10 w-10 rounded object-contain border border-gray-200 bg-white shrink-0";
+                row.appendChild(thumb);
+              }
+              const info = document.createElement("div");
+              info.className = "flex-1 min-w-0 text-[11px] text-slate-500";
+              const time = document.createElement("div");
+              time.className = "truncate font-medium text-slate-700";
+              time.textContent = timeText;
+              const objects = document.createElement("div");
+              objects.textContent = `${count} 个对象`;
+              info.append(time, objects);
+              const restoreBtn = document.createElement("button");
+              restoreBtn.className = "shrink-0 px-2 py-1 rounded bg-red-50 text-red-600 hover:bg-red-100 text-xs font-medium";
+              restoreBtn.textContent = "恢复";
+              restoreBtn.addEventListener("click", () => this.restore(index));
+              const removeBtn = document.createElement("button");
+              removeBtn.className = "shrink-0 p-1 rounded text-slate-400 hover:text-red-600 hover:bg-red-50 transition";
+              removeBtn.title = "删除此草稿";
+              removeBtn.innerHTML = '<i class="ph ph-trash"></i>';
+              removeBtn.addEventListener("click", () => this.remove(index));
+              row.append(info, restoreBtn, removeBtn);
               container.appendChild(row);
             });
             const hint = document.getElementById("draftLimitHint");
@@ -10539,7 +10560,10 @@
                 btn.onclick = () => App.ui.clearSyncData();
               }
               if (hint) {
-                hint.innerHTML = `提示：在其他字段前后缀中输入<b class="text-red-600">{${sharedId}}</b>可引用。`;
+                const code = document.createElement("b");
+                code.className = "text-red-600";
+                code.textContent = `{${sharedId}}`;
+                hint.replaceChildren("提示：在其他字段前后缀中输入", code, "可引用。");
               }
             } else if (currentMode === "ref") {
               refPanel.classList.remove("hidden");
@@ -10556,7 +10580,7 @@
                 btn.onclick = () => App.ui.saveSharedId();
               }
               if (hint) {
-                hint.innerHTML = `提示：在其他字段前后缀中输入 {共享字段名} 可引用。`;
+                hint.textContent = "提示：在其他字段前后缀中输入 {共享字段名} 可引用。";
               }
             }
 
@@ -11079,19 +11103,90 @@
           },
           showHelp: () => App.ui.showModal("helpModal"),
 
-          toggleExportMenu: function (e) {
-            if (e && e.stopPropagation) e.stopPropagation();
-            const el = document.querySelector(".export-dropdown");
-            if (!el) return;
-            el.classList.toggle("open");
-            if (el.classList.contains("open")) {
-              const close = (ev) => {
-                if (!el.contains(ev.target) || (ev.target.closest && ev.target.closest(".export-menu button"))) {
-                  el.classList.remove("open");
-                  document.removeEventListener("click", close, true);
-                }
+          // 顶部下拉菜单：popover 负责 top layer / light dismiss / Esc，
+          // 这里只处理定位、展开状态和点击后的收起。
+          initDropdownMenus: function () {
+            document.querySelectorAll(".dropdown-menu[popover]").forEach((menu) => {
+              const trigger =
+                menu.parentElement && menu.parentElement.querySelector(`button[commandfor="${menu.id}"]`);
+              if (!trigger) return;
+              let enterOnOpen = false;
+              const firstItem = () => menu.querySelector("button, a, input");
+              const place = () => {
+                const rect = trigger.getBoundingClientRect();
+                menu.style.left = `${Math.round(rect.left)}px`;
+                menu.style.top = `${Math.round(rect.bottom + 4)}px`;
               };
-              setTimeout(() => document.addEventListener("click", close, true), 0);
+              menu.addEventListener("beforetoggle", (e) => {
+                if (e.newState !== "open") return;
+                // 先隐藏，等测完尺寸再显示，避免先出现在默认位置再跳过来
+                menu.style.visibility = "hidden";
+                place();
+              });
+              menu.addEventListener("toggle", (e) => {
+                if (e.newState === "closed") {
+                  enterOnOpen = false;
+                  trigger.setAttribute("aria-expanded", "false");
+                  menu.style.visibility = "";
+                  return;
+                }
+                const width = menu.offsetWidth;
+                const height = menu.offsetHeight;
+                const rect = trigger.getBoundingClientRect();
+                const left = Math.max(
+                  8,
+                  Math.min(parseFloat(menu.style.left) || rect.left, window.innerWidth - width - 8),
+                );
+                let top = parseFloat(menu.style.top) || rect.bottom + 4;
+                if (top + height > window.innerHeight - 8) {
+                  const above = rect.top - height - 4;
+                  top = above > 8 ? above : Math.max(8, window.innerHeight - height - 8);
+                }
+                menu.style.left = `${Math.round(left)}px`;
+                menu.style.top = `${Math.round(top)}px`;
+                menu.style.visibility = "visible";
+                trigger.setAttribute("aria-expanded", "true");
+                if (enterOnOpen) {
+                  enterOnOpen = false;
+                  const first = firstItem();
+                  if (first) first.focus();
+                }
+              });
+              // 点菜单项后收起；搜索框和筛选按钮保持展开
+              menu.addEventListener("click", (e) => {
+                if (e.target.closest("input, textarea, select, label, [data-menu-keep-open]")) return;
+                if (!e.target.closest("button, a")) return;
+                if (menu.matches(":popover-open")) menu.hidePopover();
+              });
+              // 键盘：↓ 打开并进入第一项
+              trigger.addEventListener("keydown", (e) => {
+                if (e.key !== "ArrowDown") return;
+                e.preventDefault();
+                if (!menu.matches(":popover-open")) {
+                  enterOnOpen = true;
+                  trigger.click();
+                } else {
+                  const first = firstItem();
+                  if (first) first.focus();
+                }
+              });
+            });
+            // 不支持 Invoker Commands 的浏览器：手动切换 popover
+            if (!("commandForElement" in HTMLButtonElement.prototype)) {
+              document.addEventListener(
+                "click",
+                (e) => {
+                  const btn = e.target.closest('button[commandfor][command="toggle-popover"]');
+                  if (!btn) return;
+                  const target = document.getElementById(btn.getAttribute("commandfor"));
+                  if (!target || !target.hasAttribute("popover")) return;
+                  e.preventDefault();
+                  e.stopImmediatePropagation();
+                  if (target.matches(":popover-open")) target.hidePopover();
+                  else target.showPopover();
+                },
+                true,
+              );
             }
           },
 
@@ -11770,7 +11865,7 @@
           },
 
           _escapeHtml: function (s) {
-            return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+            return Utils.escapeHtml(s);
           },
 
           _collectTargets: function () {
@@ -13776,7 +13871,8 @@
         },
       };
       const FontPicker = {
-        _instances: new Map(), 
+        _instances: new Map(),
+        _seq: 0,
 
         create(container, selectEl, onChange) {
           const getOptions = () => {
@@ -13786,16 +13882,23 @@
             }
             return opts;
           };
-          const trigger = document.createElement('div');
+          const uid = `font-picker-${++FontPicker._seq}`;
+          const listId = `${uid}-list`;
+          const trigger = document.createElement('button');
+          trigger.type = 'button';
           trigger.className = 'font-select-trigger';
-          trigger.innerHTML = `<span class="font-select-trigger-label">加载中...</span><i class="ph ph-caret-down font-select-trigger-icon"></i>`;
+          trigger.setAttribute('aria-haspopup', 'listbox');
+          trigger.setAttribute('aria-expanded', 'false');
+          trigger.setAttribute('aria-controls', listId);
+          trigger.innerHTML = `<span class="font-select-trigger-label">加载中...</span><i class="ph ph-caret-down font-select-trigger-icon" aria-hidden="true"></i>`;
           const dropdown = document.createElement('div');
+          dropdown.id = uid;
           dropdown.className = 'font-select-dropdown';
           dropdown.innerHTML = `
             <div class="font-select-search-box">
-              <input type="text" class="font-select-search-input" placeholder="搜索字体…" />
+              <input type="text" class="font-select-search-input" placeholder="搜索字体…" aria-label="搜索字体" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="${listId}" />
             </div>
-            <div class="font-select-list"></div>
+            <div class="font-select-list" id="${listId}" role="listbox" aria-label="字体列表"></div>
           `;
           container.appendChild(trigger);
           document.body.appendChild(dropdown);
@@ -13804,16 +13907,46 @@
           const listEl = dropdown.querySelector('.font-select-list');
           let isOpen = false;
           let currentValue = selectEl.value || selectEl.options[0]?.value || '';
+          let activeIndex = -1;
+          const options = () => Array.from(listEl.querySelectorAll('[role="option"]'));
+          const clearActive = () => {
+            activeIndex = -1;
+            searchInput.removeAttribute('aria-activedescendant');
+            listEl.querySelectorAll('.font-select-option.active').forEach((el) => el.classList.remove('active'));
+          };
+          const setActive = (index) => {
+            const items = options();
+            if (!items.length) return;
+            activeIndex = (index + items.length) % items.length;
+            items.forEach((el, i) => el.classList.toggle('active', i === activeIndex));
+            const active = items[activeIndex];
+            searchInput.setAttribute('aria-activedescendant', active.id);
+            active.scrollIntoView({ block: 'nearest' });
+          };
+          const moveActive = (delta) => {
+            const items = options();
+            if (!items.length) return;
+            if (activeIndex < 0) setActive(delta > 0 ? 0 : items.length - 1);
+            else setActive(activeIndex + delta);
+          };
+          const pickActive = () => {
+            const active = options()[activeIndex];
+            if (!active) return;
+            setValue(active.dataset.value, null, true);
+            close({ restoreFocus: true });
+          };
           const renderList = (filter = '') => {
             const opts = getOptions();
             const q = filter.trim().toLowerCase();
             listEl.innerHTML = '';
+            clearActive();
             let anyVisible = false;
             for (const opt of opts) {
               if (opt.isSep) {
                 if (!q) {
                   const sep = document.createElement('div');
                   sep.className = 'font-select-option separator';
+                  sep.setAttribute('role', 'presentation');
                   sep.textContent = opt.label;
                   listEl.appendChild(sep);
                 }
@@ -13825,6 +13958,9 @@
               item.className = 'font-select-option' + (opt.value === currentValue ? ' selected' : '');
               item.textContent = opt.label;
               item.dataset.value = opt.value;
+              item.id = `${listId}-opt-${options().length}`;
+              item.setAttribute('role', 'option');
+              item.setAttribute('aria-selected', opt.value === currentValue ? 'true' : 'false');
               const previewFamily = opt.value.replace(/^'|'$/g, '');
               item.style.fontFamily = `"${previewFamily}", sans-serif`;
               item.addEventListener('mousedown', (e) => {
@@ -13838,6 +13974,7 @@
             if (!anyVisible) {
               const empty = document.createElement('div');
               empty.className = 'font-select-empty';
+              empty.setAttribute('role', 'presentation');
               empty.textContent = '没有匹配的字体';
               listEl.appendChild(empty);
             }
@@ -13851,6 +13988,9 @@
             currentValue = val;
             selectEl.value = val;
             syncLabel();
+            listEl.querySelectorAll('[role="option"]').forEach((el) => {
+              el.setAttribute('aria-selected', el.dataset.value === val ? 'true' : 'false');
+            });
             if (fireChange) {
               selectEl.dispatchEvent(new Event('change', { bubbles: true }));
               if (onChange) onChange(val);
@@ -13873,6 +14013,8 @@
             App.loadLocalFonts().then(() => renderList(searchInput.value));
             isOpen = true;
             trigger.classList.add('open');
+            trigger.setAttribute('aria-expanded', 'true');
+            searchInput.setAttribute('aria-expanded', 'true');
             dropdown.classList.add('open');
             positionDropdown();
             searchInput.value = '';
@@ -13883,19 +14025,64 @@
               searchInput.focus();
             });
           };
-          const close = () => {
+          const close = ({ restoreFocus = false } = {}) => {
             if (!isOpen) return;
             isOpen = false;
+            clearActive();
             trigger.classList.remove('open');
+            trigger.setAttribute('aria-expanded', 'false');
+            searchInput.setAttribute('aria-expanded', 'false');
             dropdown.classList.remove('open');
+            if (restoreFocus) trigger.focus();
           };
           trigger.addEventListener('click', (e) => {
             e.stopPropagation();
             isOpen ? close() : open();
           });
+          trigger.addEventListener('keydown', (e) => {
+            if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+            e.preventDefault();
+            if (!isOpen) open();
+          });
           searchInput.addEventListener('input', () => renderList(searchInput.value));
           searchInput.addEventListener('keydown', (e) => {
-            if (e.key === 'Escape') close();
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              close({ restoreFocus: true });
+              return;
+            }
+            if (e.key === 'ArrowDown') {
+              e.preventDefault();
+              moveActive(1);
+              return;
+            }
+            if (e.key === 'ArrowUp') {
+              e.preventDefault();
+              moveActive(-1);
+              return;
+            }
+            if (e.key === 'Home') {
+              e.preventDefault();
+              setActive(0);
+              return;
+            }
+            if (e.key === 'End') {
+              e.preventDefault();
+              setActive(options().length - 1);
+              return;
+            }
+            if (e.key === 'Enter') {
+              if (activeIndex < 0) return;
+              e.preventDefault();
+              pickActive();
+            }
+          });
+          // Tab 移出后收起；回到触发按钮或组件内部不收起
+          dropdown.addEventListener('focusout', (e) => {
+            if (!isOpen) return;
+            const next = e.relatedTarget;
+            if (next && (dropdown.contains(next) || container.contains(next))) return;
+            close();
           });
           document.addEventListener('click', (e) => {
             if (!container.contains(e.target) && !dropdown.contains(e.target)) close();
