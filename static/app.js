@@ -403,6 +403,8 @@
           dataSource: {
             fileHandle: null,
             fileHandleId: null,
+            sourceKind: "",
+            datasetId: "",
             fileName: "",
             workbook: null,
             sheetNames: [],
@@ -1158,6 +1160,20 @@
 	            this.updateUI();
 	          },
 
+	          // 模板级更新会影响所有页面，旧的逐实例快照不能安全地单独回滚
+	          resetAll: function () {
+	            this.stacks = Object.create(null);
+	            this.stackSizesByKey = Object.create(null);
+	            this.totalsByKey = Object.create(null);
+	            this.indicesByKey = Object.create(null);
+	            this.stack = [];
+	            this.stackSizes = [];
+	            this.totalBytes = 0;
+	            this.index = -1;
+	            this.activeKey = "__template__";
+	            this.updateUI();
+	          },
+
           updateUI: function () {
 	            if (App.state.paperType === "label" && App.state.label.mode === "preview") {
 	              const id = App.batch.state.activeInstanceId;
@@ -1332,11 +1348,16 @@
             let dataSource = null;
             if (opts.includeDataSource) {
               const dsState = App.state.dataSource;
-              dataSource = dsState.isActive && dsState.fileHandleId
+              const hasProjectSource =
+                dsState.isActive &&
+                (dsState.sourceKind === "local" ? !!dsState.datasetId : !!dsState.fileHandleId);
+              dataSource = hasProjectSource
                 ? {
+                    sourceKind: dsState.sourceKind === "local" ? "local" : "excel",
+                    datasetId: dsState.sourceKind === "local" ? dsState.datasetId : "",
                     fileName: dsState.fileName,
                     currentSheet: dsState.currentSheet,
-                    fileHandleId: dsState.fileHandleId,
+                    fileHandleId: dsState.sourceKind === "local" ? "" : dsState.fileHandleId,
                     imgDirId: dsState.imgDirId,
 	                    identityField: dsState.identityField || "",
                   }
@@ -1412,6 +1433,45 @@
             return json;
           },
 
+          _sanitizeTemplateObject: function (obj) {
+            const visit = (item) => {
+              if (!item || typeof item !== "object") return;
+              if (item.type === "image" && item.dataBinding?.type === "variable" && typeof item.src === "string" && item.src.startsWith("blob:")) {
+                item.src = "";
+              }
+              if (Array.isArray(item.objects)) item.objects.forEach(visit);
+            };
+            visit(obj);
+            return obj;
+          },
+
+          // 模板只保存可复用的设计数据，不带当前行的临时渲染结果
+          _sanitizeTemplateData: function (data) {
+            if (!data || typeof data !== "object") return data;
+            const clean = this._clone(data);
+            (clean.objects || []).forEach((obj) => this._sanitizeTemplateObject(obj));
+            return clean;
+          },
+
+          _sanitizeOverridesForStorage: function (overrides) {
+            if (!overrides) return overrides;
+            const clean = this._clone(overrides);
+            (clean.added || []).forEach((obj) => this._sanitizeTemplateObject(obj));
+            Object.keys(clean.props || {}).forEach((id) => {
+              const patch = clean.props[id];
+              if (!patch || typeof patch !== "object") return;
+              Object.keys(patch).forEach((key) => {
+                if (typeof patch[key] === "string" && patch[key].startsWith("blob:")) delete patch[key];
+              });
+              if (!Object.keys(patch).length) delete clean.props[id];
+            });
+            return clean;
+          },
+
+          _emptyOverrides: function () {
+            return { props: {}, content: {}, binding: {}, added: [], removedIds: [], order: [] };
+          },
+
           reset: function () {
             App.state.batch = {
               templateId: "",
@@ -1431,6 +1491,12 @@
           loadState: function (batchData) {
             if (!batchData || !batchData.templateData) return false;
             const incoming = this._clone(batchData);
+            incoming.templateData = this._sanitizeTemplateData(incoming.templateData);
+            if (Array.isArray(incoming.instances)) {
+              incoming.instances.forEach((instance) => {
+                instance.overrides = this._sanitizeOverridesForStorage(instance.overrides);
+              });
+            }
             this._assignObjectIds(incoming.templateData.objects);
             App.state.batch = {
               templateId: incoming.templateId || this._newId(),
@@ -1454,13 +1520,14 @@
             return {
               templateId: state.templateId,
               templateRevision: state.templateRevision || 1,
-              templateData: this._clone(state.templateData),
+              templateData: this._sanitizeTemplateData(state.templateData),
               identity: this._clone(state.identity || { sheet: "", field: "" }),
               activeInstanceId: state.activeInstanceId || "",
               activePageIndex: state.activePageIndex || 0,
               instances: (state.instances || []).map((instance) => {
                 const clean = this._clone(instance);
                 delete clean._baseline;
+                clean.overrides = this._sanitizeOverridesForStorage(instance.overrides);
                 return clean;
               }),
             };
@@ -1672,7 +1739,7 @@
             return text;
           },
 
-          _resolveTopLevelText: function (obj, instance, contentOverride) {
+          _resolveTopLevelText: function (obj, instance, contentOverride, serialContext) {
             let raw = this._rawText(obj);
             const binding = obj.dataBinding;
             const rowIndex = instance.source?.rowIndex || 0;
@@ -1686,7 +1753,7 @@
                 copies: instance.source?.copies || 1,
               });
             } else if (obj.isSerialNumber && obj.serialConfig) {
-              raw = App.tools._formatSerialNumber(obj.serialConfig, rowIndex);
+              raw = App.tools._formatSerialNumber(obj.serialConfig, rowIndex, serialContext);
             } else if (obj.isDynamicDate && obj.dateConfig) {
               raw = Utils.formatDate(new Date(), null, obj.dateConfig);
             } else if (binding && binding.type === "variable" && binding.field) {
@@ -1774,26 +1841,37 @@
             });
           },
 
-          resolveInstance: function (instance) {
+          resolveInstance: function (instance, serialContext) {
             this.ensureTemplate();
             const base = this._clone(this.state.templateData);
             const overrides = instance.overrides || {};
             const byId = new Map((base.objects || []).map((obj) => [obj.id, obj]));
             const removed = new Set(overrides.removedIds || []);
             let objects = (base.objects || []).filter((obj) => !removed.has(obj.id));
+            // 防御旧工程里已将新增对象写进模板、同时又保留 added 覆盖的情况
+            const existingIds = new Set(objects.map((obj) => obj.id));
             (overrides.added || []).forEach((obj) => {
-              if (!obj?.id || removed.has(obj.id)) return;
+              if (!obj?.id || removed.has(obj.id) || existingIds.has(obj.id)) return;
+              existingIds.add(obj.id);
               objects.push(this._clone(obj));
             });
             const order = overrides.order || [];
             if (order.length) {
               const ordered = [];
+              const orderedIds = new Set();
               order.forEach((id) => {
+                if (orderedIds.has(id)) return;
                 const obj = objects.find((item) => item.id === id);
-                if (obj) ordered.push(obj);
+                if (obj) {
+                  ordered.push(obj);
+                  orderedIds.add(id);
+                }
               });
               objects.forEach((obj) => {
-                if (!ordered.includes(obj)) ordered.push(obj);
+                if (!orderedIds.has(obj.id)) {
+                  ordered.push(obj);
+                  orderedIds.add(obj.id);
+                }
               });
               objects = ordered;
             }
@@ -1807,7 +1885,7 @@
               if (obj.isTable) {
                 this._resolveTable(obj, instance, contentOverride);
               } else {
-                const resolved = this._resolveTopLevelText(obj, instance, contentOverride);
+                const resolved = this._resolveTopLevelText(obj, instance, contentOverride, serialContext);
                 obj.rawContent = resolved.raw;
                 obj.prefixRaw = resolved.prefix;
                 obj.suffixRaw = resolved.suffix;
@@ -2000,10 +2078,36 @@
               });
             }
             if (obj.isSerialNumber && obj.serialConfig) {
-              return App.tools._formatSerialNumber(obj.serialConfig, instance.source?.rowIndex || 0);
+              return App.tools._formatSerialNumber(obj.serialConfig, instance.source?.rowIndex || 0, App.tools._getLabelSerialRenderContext());
             }
             if (obj.isDynamicDate && obj.dateConfig) return Utils.formatDate(new Date(), null, obj.dateConfig);
             return null;
+          },
+
+          _runtimePropKeys: function (currentObj, baselineObj) {
+            const always = new Set();
+            const compared = new Set();
+            const dynamicBinding = currentObj?.dataBinding?.type === "variable" || baselineObj?.dataBinding?.type === "variable";
+            if ((currentObj?.type === "image" || baselineObj?.type === "image") && dynamicBinding) {
+              ["src", "crossOrigin"].forEach((key) => always.add(key));
+              ["width", "height", "scaleX", "scaleY"].forEach((key) => compared.add(key));
+            }
+            const barcode = currentObj?.isBarcode || baselineObj?.isBarcode;
+            const dynamicBarcode =
+              barcode &&
+              (dynamicBinding ||
+                currentObj?.isSerialNumber ||
+                baselineObj?.isSerialNumber ||
+                currentObj?.isDynamicDate ||
+                baselineObj?.isDynamicDate ||
+                currentObj?.isDynamicPageNum ||
+                baselineObj?.isDynamicPageNum);
+            if (dynamicBarcode) {
+              ["objects", "width", "height"].forEach((key) => always.add(key));
+              ["scaleX", "scaleY", "barcodeConfig"].forEach((key) => compared.add(key));
+            }
+            if (currentObj?.isTable || baselineObj?.isTable) compared.add("tableData");
+            return { always, compared };
           },
 
           _captureDiff: function (current, baseline, instance, previous) {
@@ -2030,7 +2134,7 @@
             currentById.forEach((obj, id) => {
               if (!baselineById.has(id)) {
                 overrides.removedIds = overrides.removedIds.filter((item) => item !== id);
-                if (!overrides.added.some((item) => item.id === id)) overrides.added.push(this._clone(obj));
+                if (!overrides.added.some((item) => item.id === id)) overrides.added.push(this._sanitizeTemplateObject(this._clone(obj)));
               }
             });
 
@@ -2054,12 +2158,46 @@
               const baselineObj = baselineById.get(id);
               if (!baselineObj) return;
               const propPatch = {};
+              const runtimeKeys = this._runtimePropKeys(currentObj, baselineObj);
+              const previousObj = previousById.get(id);
               const keys = new Set([...Object.keys(currentObj), ...Object.keys(baselineObj)]);
               keys.forEach((key) => {
                 if (skip.has(key)) return;
 	                const isTextObject = ["i-text", "textbox", "text"].includes(currentObj.type);
 	                if (isTextObject && key === "width" && !currentObj.__batchManualWidth) return;
 	                if (isTextObject && key === "height" && !currentObj.__batchManualHeight) return;
+                // 动态图片/条码的自然尺寸、缩放、生成路径会随当前行变化：
+                // 与上一次实际渲染基线相同说明只是运行期差异，不应当作本页修改
+                if (runtimeKeys.always.has(key)) return;
+                if (runtimeKeys.compared.has(key) && previousObj) {
+                  let runtimeUnchanged = this._same(currentObj[key], previousObj[key]);
+                  // 绑定图片换行重载时会保持视觉尺寸；只有用户手动缩放改变了视觉尺寸才提升尺寸与缩放属性
+                  if (
+                    ["width", "height", "scaleX", "scaleY"].includes(key) &&
+                    currentObj.type === "image" &&
+                    baselineObj.type === "image"
+                  ) {
+                    const visual = (obj) => ({
+                      w: (Number(obj.width) || 0) * (Number(obj.scaleX) || 0),
+                      h: (Number(obj.height) || 0) * (Number(obj.scaleY) || 0),
+                    });
+                    const now = visual(currentObj);
+                    const before = visual(previousObj);
+                    const resized =
+                      Math.abs(now.w - before.w) > Math.max(0.05, Math.abs(before.w) * 0.001) ||
+                      Math.abs(now.h - before.h) > Math.max(0.05, Math.abs(before.h) * 0.001);
+                    runtimeUnchanged = !resized;
+                  }
+                  // 条码内容文本由当前行数据生成，只有其他配置键变化才算用户修改
+                  if (!runtimeUnchanged && key === "barcodeConfig" && currentObj[key] && previousObj[key]) {
+                    const currentConfig = this._clone(currentObj[key]);
+                    const previousConfig = this._clone(previousObj[key]);
+                    delete currentConfig.text;
+                    delete previousConfig.text;
+                    runtimeUnchanged = this._same(currentConfig, previousConfig);
+                  }
+                  if (runtimeUnchanged) return;
+                }
                 if (!this._same(currentObj[key], baselineObj[key])) propPatch[key] = this._clone(currentObj[key]);
               });
               if (Object.keys(propPatch).length) {
@@ -2140,6 +2278,302 @@
             );
           },
 
+          _modifiedSummary: function (instance) {
+            const overrides = instance?.overrides || {};
+            const tags = [];
+            if (Object.keys(overrides.props || {}).length) tags.push("样式/位置");
+            if (Object.keys(overrides.content || {}).length) tags.push("文本内容");
+            if (Object.keys(overrides.binding || {}).length) tags.push("字段绑定");
+            const addedCount = (overrides.added || []).length;
+            const removedCount = (overrides.removedIds || []).length;
+            if (addedCount) tags.push(`新增 ${addedCount} 个对象`);
+            if (removedCount) tags.push(`删除 ${removedCount} 个对象`);
+            if ((overrides.order || []).length && !addedCount && !removedCount) tags.push("图层顺序");
+            return { modified: tags.length > 0, tags };
+          },
+
+          // 当前输出范围内，按物理页汇总仍然保有个性化覆盖的页面
+          getModifiedInstances: function (totalPages) {
+            if (App.state.paperType === "label" && App.state.label.mode === "preview") return [];
+            const max = Math.max(1, totalPages || App.dataSource.calculateTotalPages());
+            const result = [];
+            (this.state.instances || []).forEach((instance) => {
+              const summary = this._modifiedSummary(instance);
+              if (!summary.modified) return;
+              const index = Number.isInteger(instance.source?.itemIndex) ? instance.source.itemIndex : instance.pageIndex;
+              if (!(index >= 0 && index < max)) return;
+              result.push({
+                instanceId: instance.id,
+                pageIndex: index,
+                pageNumber: index + 1,
+                tags: summary.tags,
+              });
+            });
+            return result.sort((a, b) => a.pageIndex - b.pageIndex);
+          },
+
+          _isPageContentLockedObject: function (obj) {
+            return !!(
+              obj &&
+              (obj.dataBinding?.type === "variable" ||
+                obj.isDynamicDate ||
+                obj.isDynamicPageNum ||
+                obj.isSerialNumber)
+            );
+          },
+
+          _isDerivedContentObject: function (obj) {
+            return this._isPageContentLockedObject(obj) || !!(obj && obj.syncMode === "ref" && obj.refId);
+          },
+
+          _isPageContentLockedCell: function (cell) {
+            return !!(cell && cell.dataBinding?.type === "variable");
+          },
+
+          _isDerivedContentCell: function (cell) {
+            return this._isPageContentLockedCell(cell) || !!(cell && cell.syncMode === "ref" && cell.refId);
+          },
+
+          // 静态文字/单元格的修改属于模板；由字段、日期、页码、份数、条码等驱动的
+          // 手工内容覆盖只属于当前实例，不能被烘焙进模板
+          _classifyContentOverride: function (target, patch) {
+            const promoted = {};
+            const retained = {};
+            if (!target || !patch) return { promoted, retained };
+            ["prefixRaw", "suffixRaw"].forEach((key) => {
+              if (patch[key] !== undefined) promoted[key] = patch[key];
+            });
+            if (!target.isTable && patch.rawContent !== undefined) {
+              if (this._isDerivedContentObject(target)) {
+                if (this._isPageContentLockedObject(target)) retained.rawContent = patch.rawContent;
+              } else {
+                promoted.rawContent = patch.rawContent;
+              }
+            }
+            if (patch.cells && target.isTable && target.tableData?.cells) {
+              const promotedCells = {};
+              const retainedCells = {};
+              Object.keys(patch.cells).forEach((key) => {
+                const entry = patch.cells[key];
+                if (!entry || entry.text === undefined) return;
+                const [rowIndex, colIndex] = key.split(":").map(Number);
+                const cell = target.tableData.cells?.[rowIndex]?.[colIndex];
+                if (!cell || this._isDerivedContentCell(cell)) {
+                  if (cell && this._isPageContentLockedCell(cell)) retainedCells[key] = { text: entry.text };
+                  return;
+                }
+                promotedCells[key] = { text: entry.text };
+              });
+              if (Object.keys(promotedCells).length) promoted.cells = promotedCells;
+              if (Object.keys(retainedCells).length) retained.cells = retainedCells;
+            }
+            return { promoted, retained };
+          },
+
+          // 只取用户可编辑的设计属性，过滤渲染过程生成的字段
+          _templatePropPatch: function (target, patch) {
+            const clean = {};
+            if (!target || !patch) return clean;
+            const alwaysSkip = new Set([
+              "id",
+              "text",
+              "rawContent",
+              "prefix",
+              "suffix",
+              "prefixRaw",
+              "suffixRaw",
+              "dataBinding",
+              "batchInstanceId",
+              "templateObjectId",
+              "batchLabelOrigin",
+              "syncMode",
+              "sharedId",
+              "refId",
+              "selectable",
+              "evented",
+              "editable",
+            ]);
+            Object.keys(patch).forEach((key) => {
+              if (alwaysSkip.has(key)) return;
+              if (target.isBarcode && ["objects", "width", "height"].includes(key)) return;
+              let value = patch[key];
+              if (typeof value === "string" && value.startsWith("blob:")) return;
+              if (key === "barcodeConfig" && value && typeof value === "object") {
+                const cfg = this._clone(value);
+                if (this._isDerivedContentObject(target) && target.barcodeConfig?.text !== undefined) {
+                  cfg.text = target.barcodeConfig.text;
+                }
+                value = cfg;
+              }
+              if (key === "tableData" && target.isTable && value && typeof value === "object") {
+                const table = this._clone(value);
+                const oldCells = target.tableData?.cells || [];
+                (table.cells || []).forEach((row, rowIndex) => {
+                  (row || []).forEach((cell, colIndex) => {
+                    if (!cell || !this._isDerivedContentCell(cell)) return;
+                    const oldCell = oldCells[rowIndex]?.[colIndex];
+                    cell.text = oldCell ? oldCell.text : "";
+                  });
+                });
+                value = table;
+              }
+              const cloned = this._clone(value);
+              if (this._same(target[key], cloned)) return;
+              clean[key] = cloned;
+            });
+            return clean;
+          },
+
+          _hasPromotableOverrides: function (instance) {
+            if (!instance || !this.state.templateData) return false;
+            const overrides = instance.overrides || {};
+            const objects = this.state.templateData.objects || [];
+            const byId = new Map(objects.map((obj) => [obj.id, obj]));
+            if ((overrides.added || []).some((obj) => obj && obj.id)) return true;
+            if ((overrides.removedIds || []).some((id) => byId.has(id))) return true;
+            if ((overrides.order || []).length) return true;
+            if (Object.keys(overrides.binding || {}).some((id) => byId.has(id))) return true;
+            if (
+              Object.keys(overrides.props || {}).some((id) => {
+                const target = byId.get(id);
+                return !!target && Object.keys(this._templatePropPatch(target, overrides.props[id] || {})).length > 0;
+              })
+            ) {
+              return true;
+            }
+            return Object.keys(overrides.content || {}).some((id) => {
+              const target = byId.get(id);
+              if (!target) return false;
+              return Object.keys(this._classifyContentOverride(target, overrides.content[id] || {}).promoted).length > 0;
+            });
+          },
+
+          // 把活动页的修改差异提升到原始模板，而不是把解析、渲染后的画布复制进模板
+          _collectTemplatePromotion: function (instance) {
+            if (!instance || !this.state.templateData) return null;
+            const template = this._sanitizeTemplateData(this.state.templateData);
+            template.objects = Array.isArray(template.objects) ? template.objects : [];
+            const overrides = this._clone(instance.overrides || this._emptyOverrides());
+            const retained = this._emptyOverrides();
+            const byId = new Map(template.objects.map((obj) => [obj.id, obj]));
+            let changed = false;
+
+            Object.keys(overrides.binding || {}).forEach((id) => {
+              const target = byId.get(id);
+              if (!target) return;
+              const binding = overrides.binding[id];
+              if (binding === null || binding === undefined) delete target.dataBinding;
+              else target.dataBinding = this._clone(binding);
+              changed = true;
+            });
+
+            Object.keys(overrides.props || {}).forEach((id) => {
+              const target = byId.get(id);
+              if (!target) return;
+              const patch = this._templatePropPatch(target, overrides.props[id] || {});
+              if (!Object.keys(patch).length) return;
+              this._deepMerge(target, patch);
+              changed = true;
+            });
+
+            Object.keys(overrides.content || {}).forEach((id) => {
+              const target = byId.get(id);
+              if (!target) return;
+              const parts = this._classifyContentOverride(target, overrides.content[id] || {});
+              if (Object.keys(parts.retained).length) retained.content[id] = this._clone(parts.retained);
+              const patch = parts.promoted;
+              if (!Object.keys(patch).length) return;
+              if (patch.prefixRaw !== undefined) {
+                target.prefixRaw = patch.prefixRaw;
+                target.prefix = patch.prefixRaw;
+                changed = true;
+              }
+              if (patch.suffixRaw !== undefined) {
+                target.suffixRaw = patch.suffixRaw;
+                target.suffix = patch.suffixRaw;
+                changed = true;
+              }
+              if (patch.rawContent !== undefined) {
+                target.rawContent = patch.rawContent;
+                const pre = target.prefixRaw !== undefined ? target.prefixRaw : target.prefix || "";
+                const suf = target.suffixRaw !== undefined ? target.suffixRaw : target.suffix || "";
+                if (["i-text", "textbox", "text"].includes(target.type)) target.text = pre + patch.rawContent + suf;
+                if (target.isBarcode && target.barcodeConfig) target.barcodeConfig.text = pre + patch.rawContent + suf;
+                changed = true;
+              }
+              if (patch.cells) {
+                Object.keys(patch.cells).forEach((key) => {
+                  const [rowIndex, colIndex] = key.split(":").map(Number);
+                  const cell = target.tableData?.cells?.[rowIndex]?.[colIndex];
+                  const text = patch.cells[key]?.text;
+                  if (!cell || text === undefined) return;
+                  cell.text = text;
+                  changed = true;
+                });
+              }
+            });
+
+            const removed = new Set(overrides.removedIds || []);
+            if (removed.size) {
+              const before = template.objects.length;
+              template.objects = template.objects.filter((obj) => !removed.has(obj.id));
+              if (template.objects.length !== before) changed = true;
+            }
+
+            const usedIds = new Set(template.objects.map((obj) => obj.id).filter(Boolean));
+            (overrides.added || []).forEach((obj) => {
+              if (!obj) return;
+              const copy = this._sanitizeTemplateObject(this._clone(obj));
+              delete copy.batchInstanceId;
+              delete copy.batchLabelOrigin;
+              delete copy.templateObjectId;
+              if (!copy.id || usedIds.has(copy.id)) copy.id = this._newId();
+              usedIds.add(copy.id);
+              template.objects.push(copy);
+              changed = true;
+            });
+
+            const order = (overrides.order || []).filter((id) => byId.has(id) || usedIds.has(id));
+            if (order.length) {
+              const ordered = [];
+              const seen = new Set();
+              order.forEach((id) => {
+                const obj = template.objects.find((item) => item.id === id);
+                if (obj && !seen.has(id)) {
+                  ordered.push(obj);
+                  seen.add(id);
+                }
+              });
+              template.objects.forEach((obj) => {
+                if (!seen.has(obj.id)) {
+                  ordered.push(obj);
+                  seen.add(obj.id);
+                }
+              });
+              const oldOrder = template.objects.map((obj) => obj.id);
+              if (ordered.some((obj, index) => obj.id !== oldOrder[index])) changed = true;
+              template.objects = ordered;
+            }
+
+            return { template, retained, changed };
+          },
+
+          // 模板更新后，把其他实例已有的覆盖重新对照新模板归一化，避免冗余覆盖造成假阳性标记
+          _rebaseInactiveInstances: function (activeId) {
+            (this.state.instances || []).forEach((instance) => {
+              if (instance.id === activeId) return;
+              if (!this._hasOverrides(instance)) {
+                instance._baseline = null;
+                return;
+              }
+              const previous = instance._baseline || null;
+              const resolved = this.resolveInstance(instance);
+              const base = this.resolveInstance({ ...instance, overrides: this._emptyOverrides() });
+              instance.overrides = this._captureDiff(resolved, base, instance, previous);
+              instance._baseline = null;
+            });
+          },
+
           contentOverrideOf: function (obj) {
             if (!obj) return null;
             const instance = this.state.instances.find((item) => item.id === this.state.activeInstanceId);
@@ -2193,7 +2627,7 @@
 	              ...instance,
 	              overrides: { props: {}, content: {}, binding: {}, added: [], removedIds: [], order: [] },
 	            };
-	            const defaultObj = this.resolveInstance(defaultInstance).objects.find((item) => item.id === templateId);
+	            const defaultObj = this.resolveInstance(defaultInstance, App.tools._getLabelSerialRenderContext()).objects.find((item) => item.id === templateId);
 	            if (!defaultObj) {
 	              const local = obj.toObject(CUSTOM_PROPS);
 	              local.left -= obj.batchLabelOrigin?.x || 0;
@@ -2353,7 +2787,59 @@
 	              .forEach((obj) => this.captureLabelObject(obj));
 	          },
 
-	          assignAddedLabelObject: function (obj) {
+	          // 标签预览里的序列规则属于模板级设置：修改的是整条序列，不应固化成当前标签的一段文字。
+          // 写回模板并同步设计态内容，同时清理旧逻辑留在实例上的序列文字覆盖，让全部标签按新规则重排。
+          updateLabelSerialRule: function (templateId, config) {
+            if (!templateId || !config) return null;
+            const rule = this._clone(config);
+            const updateObjects = (objects) => {
+              (objects || []).forEach((obj) => {
+                if (!obj) return;
+                if (obj.id === templateId) {
+                  obj.isSerialNumber = true;
+                  obj.serialConfig = this._clone(rule);
+                }
+                if (Array.isArray(obj.objects)) updateObjects(obj.objects);
+              });
+            };
+            if (this.state.templateData) updateObjects(this.state.templateData.objects);
+            const design = App.state.label.designContent;
+            if (design && typeof design === "object") updateObjects(design.objects);
+            this.state.templateRevision = Math.max(1, this.state.templateRevision || 0) + 1;
+
+            const scrubOverrides = (overrides) => {
+              if (!overrides) return;
+              const props = overrides.props?.[templateId];
+              if (props && props.serialConfig !== undefined) {
+                delete props.serialConfig;
+                if (!Object.keys(props).length) delete overrides.props[templateId];
+              }
+              const content = overrides.content?.[templateId];
+              if (content && content.rawContent !== undefined) {
+                delete content.rawContent;
+                if (!Object.keys(content).length) delete overrides.content[templateId];
+              }
+            };
+            (this.state.instances || []).forEach((instance) => scrubOverrides(instance.overrides));
+            // 撤销快照里也不能保留失效的序列文字，否则撤销会把它重新盖到新规则上。
+            Object.keys(this._labelHistory || {}).forEach((instanceId) => {
+              const history = this._labelHistory[instanceId];
+              if (!history || !Array.isArray(history.stack)) return;
+              history.stack = history.stack.map((snapshot) => {
+                try {
+                  const overrides = JSON.parse(snapshot);
+                  scrubOverrides(overrides);
+                  return JSON.stringify(overrides);
+                } catch (error) {
+                  return snapshot;
+                }
+              });
+            });
+            App.history.updateUI();
+            return { templateId, config: rule };
+          },
+
+          assignAddedLabelObject: function (obj) {
 	            if (this._rendering || !obj || App.state.paperType !== "label" || App.state.label.mode !== "preview") return;
 	            if (obj.batchInstanceId || obj.isGrid) return;
 	            const cfg = App.paper.getSettings();
@@ -2447,34 +2933,187 @@
             }
             if (!this.state.activeInstanceId) return;
             this.captureActive();
-            const current = this._canvasJson();
-            this.state.templateData = current;
-            this.state.templateRevision = (this.state.templateRevision || 1) + 1;
             const instance = this.state.instances.find((item) => item.id === this.state.activeInstanceId);
-            if (instance) instance._baseline = null;
+            if (!instance) return;
+            const promotion = this._collectTemplatePromotion(instance);
+            if (!promotion || !promotion.changed) {
+              this.updateUI();
+              return Utils.toast("当前页没有可同步到模板的修改", "info");
+            }
+            const totalPages = Math.max(1, App.dataSource.calculateTotalPages());
+            const modifiedPages = this.getModifiedInstances(totalPages);
+            const others = modifiedPages.filter((item) => item.instanceId !== instance.id);
+            let message = "将把当前页的修改写入模板";
+            if (totalPages > 1) {
+              message += `，并应用到其余 ${Math.max(0, totalPages - 1 - others.length)} 个未单独设置的页面`;
+            }
+            if (others.length) {
+              message += `；另有 ${others.length} 个已单独设置的页面会保留自己的修改（${others.map((item) => `第 ${item.pageNumber} 页`).join("、")}）`;
+            }
+            message += "。是否继续？";
+            if (!window.confirm(message)) return;
+
+            this.state.templateData = this._sanitizeTemplateData(promotion.template);
+            this.state.templateRevision = (this.state.templateRevision || 1) + 1;
+            // 已提升的修改不再属于源页覆盖；仅保留绑定字段等只能作用于当前页的内容锁
+            instance.overrides = promotion.retained;
+            instance._baseline = null;
+            this._rebaseInactiveInstances(instance.id);
+            // 模板级更新无法由单个实例的撤销栈完整回滚，清空旧快照避免局部撤销
+            if (App.history.resetAll) App.history.resetAll();
             this._forceReload = true;
             await App.dataSource.renderPage(this.state.activePageIndex || 0);
             App.state.hasUnsavedChanges = true;
             App.draft.schedule();
-            Utils.toast("当前页修改已同步到全部未单独设置的页面");
+
+            const remaining = this.getModifiedInstances(Math.max(1, App.dataSource.calculateTotalPages()));
+            const syncedCount = Math.max(0, totalPages - remaining.length);
+            const keptText = remaining.map((item) => `第 ${item.pageNumber} 页`).join("、");
+            const result =
+              `模板已更新：${syncedCount} 个页面已同步` +
+              (remaining.length ? `；${remaining.length} 个已单独设置的页面保留（${keptText}）` : "");
+            Utils.toast(result, remaining.length ? "info" : "success");
+          },
+
+          closeOverridePanel: function () {
+            const panel = document.getElementById("vdpOverridePanel");
+            if (panel) panel.classList.add("hidden");
+            document.getElementById("vdpOverrideBadge")?.setAttribute("aria-expanded", "false");
+          },
+
+          _bindOverridePanelDismiss: function () {
+            if (this._overridePanelBound) return;
+            this._overridePanelBound = true;
+            document.addEventListener("click", (event) => {
+              const panel = document.getElementById("vdpOverridePanel");
+              const badge = document.getElementById("vdpOverrideBadge");
+              if (!panel || panel.classList.contains("hidden")) return;
+              if (panel.contains(event.target) || badge?.contains(event.target)) return;
+              this.closeOverridePanel();
+            });
+            document.addEventListener("keydown", (event) => {
+              if (event.key !== "Escape") return;
+              const panel = document.getElementById("vdpOverridePanel");
+              if (panel && !panel.classList.contains("hidden")) this.closeOverridePanel();
+            });
+          },
+
+          toggleOverridePanel: function () {
+            if (App.state.paperType === "label" && App.state.label.mode === "preview") return;
+            const panel = document.getElementById("vdpOverridePanel");
+            if (!panel) return;
+            if (!panel.classList.contains("hidden")) {
+              this.closeOverridePanel();
+              return;
+            }
+            this.updateUI();
+            if (!this.getModifiedInstances().length) return;
+            this._bindOverridePanelDismiss();
+            panel.classList.remove("hidden");
+            document.getElementById("vdpOverrideBadge")?.setAttribute("aria-expanded", "true");
+          },
+
+          renderOverridePanel: function (modifiedPages) {
+            const panel = document.getElementById("vdpOverridePanel");
+            const listEl = document.getElementById("vdpOverrideList");
+            if (!panel || !listEl) return;
+            if (!modifiedPages.length) {
+              this.closeOverridePanel();
+              return;
+            }
+            const activeId = this.state.activeInstanceId;
+            listEl.innerHTML = modifiedPages
+              .map((item) => {
+                const isActive = item.instanceId === activeId;
+                return `<button type="button" onclick="App.batch.jumpToModifiedPage(${item.pageIndex})" class="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl border ${isActive ? "border-amber-200 bg-amber-50/70" : "border-transparent hover:bg-slate-50"} text-left transition">
+                  <span class="flex flex-col min-w-0">
+                    <span class="text-xs font-bold ${isActive ? "text-amber-800" : "text-slate-700"}">第 ${item.pageNumber} 页${isActive ? '<span class="ml-1 text-[9px] font-bold text-amber-600">当前</span>' : ""}</span>
+                    <span class="text-[10px] text-slate-400 truncate">${item.tags.join(" · ")}</span>
+                  </span>
+                  <i class="ph ph-caret-right text-xs text-slate-300"></i>
+                </button>`;
+              })
+              .join("");
+            const activeIndex = modifiedPages.findIndex((item) => item.instanceId === activeId);
+            const pos = document.getElementById("vdpOverridePosition");
+            if (pos) pos.textContent = activeIndex >= 0 ? `${activeIndex + 1} / ${modifiedPages.length} 处` : `共 ${modifiedPages.length} 个页面`;
+            ["vdpPrevModifiedBtn", "vdpNextModifiedBtn"].forEach((id) => {
+              const button = document.getElementById(id);
+              if (button) button.disabled = modifiedPages.length < 2;
+            });
+          },
+
+          jumpToModifiedPage: async function (pageIndex, keepOpen = false) {
+            if (!keepOpen) this.closeOverridePanel();
+            await App.dataSource.nav("goto", Math.max(1, Number(pageIndex) + 1));
+          },
+
+          gotoAdjacentModified: function (direction) {
+            const modifiedPages = this.getModifiedInstances();
+            if (!modifiedPages.length) return;
+            const currentPage = this.state.activePageIndex || 0;
+            let target;
+            if (direction > 0) {
+              target = modifiedPages.find((item) => item.pageIndex > currentPage) || modifiedPages[0];
+            } else {
+              const before = modifiedPages.filter((item) => item.pageIndex < currentPage);
+              target = before.length ? before[before.length - 1] : modifiedPages[modifiedPages.length - 1];
+            }
+            if (target) return this.jumpToModifiedPage(target.pageIndex, true);
           },
 
           updateUI: function () {
             const instance = this.state.instances.find((item) => item.id === this.state.activeInstanceId);
             const active = !!instance;
             const customized = this._hasOverrides(instance);
+            const isLabelPreview = App.state.paperType === "label" && App.state.label.mode === "preview";
+            const modifiedPages = isLabelPreview ? [] : this.getModifiedInstances();
             const badge = document.getElementById("vdpOverrideBadge");
+            const badgeText = document.getElementById("vdpOverrideBadgeText");
             const resetBtn = document.getElementById("vdpResetPageBtn");
             const applyBtn = document.getElementById("vdpApplyTemplateBtn");
             const selectedReset = document.getElementById("batchResetContentBtn");
-            if (badge) badge.classList.toggle("hidden", !customized);
+            if (badge) {
+              if (isLabelPreview) {
+                badge.classList.toggle("hidden", !customized);
+                badge.classList.toggle("flex", customized);
+                badge.disabled = true;
+                if (badgeText) badgeText.textContent = "此标签已修改";
+                badge.title = "当前标签有单独设置";
+                badge.setAttribute("aria-expanded", "false");
+              } else {
+                const show = modifiedPages.length > 0;
+                badge.classList.toggle("hidden", !show);
+                badge.classList.toggle("flex", show);
+                badge.disabled = !show;
+                if (badgeText) {
+                  if (customized) {
+                    badgeText.textContent = modifiedPages.length > 1 ? `本页已修改 · 共 ${modifiedPages.length} 页` : "本页已修改";
+                  } else {
+                    badgeText.textContent = `已修改 ${modifiedPages.length} 页`;
+                  }
+                }
+                badge.title = customized ? "本页有单独设置，点击查看所有已修改页面" : "点击查看已修改页面并快速定位";
+                if (!show) badge.setAttribute("aria-expanded", "false");
+              }
+            }
+            if (isLabelPreview) this.closeOverridePanel();
+            else this.renderOverridePanel(modifiedPages);
             if (resetBtn) {
               resetBtn.classList.remove("hidden");
               resetBtn.disabled = !customized;
             }
             if (applyBtn) {
               applyBtn.classList.remove("hidden");
-              applyBtn.disabled = !active;
+              const promotable = active && !isLabelPreview && this._hasPromotableOverrides(instance);
+              applyBtn.disabled = !promotable;
+              applyBtn.title = !active
+                ? "请先进入可编辑页面"
+                : isLabelPreview
+                  ? "请先切换到设计模式修改模板"
+                  : !promotable
+                    ? "当前页没有可同步到模板的修改"
+                    : "把当前页的修改同步到所有未单独设置的页面";
             }
             if (selectedReset) {
               const obj = App.canvas?.getActiveObject();
@@ -3956,6 +4595,1214 @@
           },
         },
 
+        localData: {
+          DATA_PREFIX: "paperstudio:local-data:v1:",
+          META_PREFIX: "paperstudio:local-meta:v1:",
+          PAGE_SIZE: 100,
+          _ui: null,
+          _bound: false,
+          _saving: false,
+          _savingAsLocal: false,
+          _state: null,
+
+          _getUI: function () {
+            if (this._ui) return this._ui;
+            this._ui = {
+              dialog: document.getElementById("localDataModal"),
+              listView: document.getElementById("localDataListView"),
+              list: document.getElementById("localDataList"),
+              editView: document.getElementById("localDataEditView"),
+              nameInput: document.getElementById("localDatasetName"),
+              dirtyLabel: document.getElementById("localDataDirty"),
+              gridSection: document.getElementById("localGridSection"),
+              tabs: document.getElementById("localTableTabs"),
+              gridWrap: document.getElementById("localGridWrap"),
+              pageInfo: document.getElementById("localPageInfo"),
+              prevPage: document.getElementById("localPrevPage"),
+              nextPage: document.getElementById("localNextPage"),
+              textPanel: document.getElementById("localTextImportPanel"),
+              textInput: document.getElementById("localTextImportInput"),
+            };
+            return this._ui;
+          },
+
+          _ensureBound: function () {
+            if (this._bound) return;
+            const ui = this._getUI();
+            if (!ui.dialog) return;
+            this._bound = true;
+            ui.dialog.addEventListener("cancel", (e) => {
+              e.preventDefault();
+              this.requestClose();
+            });
+            ui.dialog.addEventListener("click", (e) => {
+              if (e.target === ui.dialog) this.requestClose();
+            });
+            ui.nameInput.addEventListener("input", () => {
+              if (!this._state || !this._state.draft) return;
+              this._state.draft.name = ui.nameInput.value;
+              this._markDirty(false);
+            });
+            ui.tabs.addEventListener("click", (e) => {
+              const btn = e.target.closest("[data-table-index]");
+              if (!btn || !this._state || !this._state.draft) return;
+              this._state.tableIndex = parseInt(btn.dataset.tableIndex, 10) || 0;
+              this._state.page = 0;
+              this._hideTextImport();
+              this._renderEditor();
+            });
+            ui.list.addEventListener("click", (e) => {
+              const btn = e.target.closest("[data-action]");
+              if (!btn) return;
+              this._onListAction(btn.dataset.action, btn.dataset.id);
+            });
+            ui.gridWrap.addEventListener("input", (e) => {
+              const input = e.target.closest("[data-cell-row]");
+              if (!input || !this._state || !this._state.draft) return;
+              const t = this._currentTable();
+              const r = parseInt(input.dataset.cellRow, 10);
+              const c = parseInt(input.dataset.col, 10);
+              if (!t || !t.rows[r] || !t.fields[c]) return;
+              t.rows[r][t.fields[c]] = input.value;
+              this._markDirty(false);
+            });
+            ui.gridWrap.addEventListener("change", (e) => {
+              const input = e.target.closest("[data-field-input]");
+              if (!input) return;
+              this._renameField(parseInt(input.dataset.col, 10), input.value);
+            });
+            ui.gridWrap.addEventListener("paste", (e) => this._onGridPaste(e));
+            ui.gridWrap.addEventListener("click", (e) => {
+              const btn = e.target.closest("[data-grid-action]");
+              if (!btn) return;
+              if (btn.dataset.gridAction === "delete-row") {
+                this._deleteRow(parseInt(btn.dataset.row, 10));
+              } else if (btn.dataset.gridAction === "delete-col") {
+                this._deleteField(parseInt(btn.dataset.col, 10));
+              }
+            });
+          },
+
+          _getState: function () {
+            if (!this._state) {
+              this._state = {
+                view: "list",
+                list: [],
+                draft: null,
+                tableIndex: 0,
+                page: 0,
+                dirty: false,
+                structural: false,
+                isNew: false,
+              };
+            }
+            return this._state;
+          },
+
+          _newId: function () {
+            return `local_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`;
+          },
+
+          _clone: function (value) {
+            return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+          },
+
+          _cellText: function (value) {
+            if (value === undefined || value === null) return "";
+            if (typeof value === "string") return value;
+            if (typeof value === "number" || typeof value === "boolean") return String(value);
+            throw new Error("单元格只能包含文本、数字或空值");
+          },
+
+          _normalizeFieldNames: function (names) {
+            const used = new Set();
+            return (names || []).map((raw, index) => {
+              const base = String(raw === undefined || raw === null ? "" : raw).trim() || `列${index + 1}`;
+              let candidate = base;
+              let n = 2;
+              while (used.has(candidate) || candidate === "__proto__") {
+                candidate = `${base}_${n++}`;
+              }
+              used.add(candidate);
+              return candidate;
+            });
+          },
+
+          _uniqueFieldName: function (base, fields) {
+            const used = new Set(fields || []);
+            let name = String(base || "字段").trim() || "字段";
+            let n = 2;
+            while (used.has(name) || name === "__proto__") name = `${base}_${n++}`;
+            return name;
+          },
+
+          _makeTableName: function (raw, usedLower) {
+            let base = String(raw === undefined || raw === null ? "" : raw)
+              .trim()
+              .replace(/[\[\]:*?\/\\\x00-\x1f]/g, "_");
+            if (!base) base = "表";
+            base = base.slice(0, 31);
+            let candidate = base;
+            let n = 2;
+            while (usedLower && usedLower.has(candidate.toLowerCase())) {
+              const suffix = `_${n++}`;
+              candidate = `${base.slice(0, 31 - suffix.length)}${suffix}`;
+            }
+            return candidate;
+          },
+
+          _uniqueDatasetName: function (base, metas, excludeId) {
+            const used = new Set((metas || []).filter((m) => m.id !== excludeId).map((m) => String(m.name || "")));
+            const clean = String(base || "").trim() || "本地数据表";
+            if (!used.has(clean)) return clean;
+            let n = 2;
+            while (used.has(`${clean} ${n}`)) n++;
+            return `${clean} ${n}`;
+          },
+
+          validateDataset: function (raw) {
+            if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+              throw new Error("数据表结构无效");
+            }
+            const name = String(raw.name === undefined || raw.name === null ? "" : raw.name).trim();
+            if (!name) throw new Error("数据表名称不能为空");
+            if (!Array.isArray(raw.tables) || raw.tables.length === 0) {
+              throw new Error("数据表至少需要一张表");
+            }
+            const usedTables = new Set();
+            const tables = raw.tables.map((table, tableIndex) => {
+              if (!table || typeof table !== "object" || Array.isArray(table)) {
+                throw new Error(`第 ${tableIndex + 1} 张表结构无效`);
+              }
+              const tableName = String(table.name === undefined || table.name === null ? "" : table.name).trim();
+              if (!tableName) throw new Error(`第 ${tableIndex + 1} 张表缺少名称`);
+              if (tableName.length > 31) throw new Error(`表名 "${tableName}" 超过 31 个字符`);
+              if (/[\[\]:*?\/\\\x00-\x1f]/.test(tableName)) {
+                throw new Error(`表名 "${tableName}" 包含不允许的字符`);
+              }
+              const lower = tableName.toLowerCase();
+              if (usedTables.has(lower)) throw new Error(`表名 "${tableName}" 重复`);
+              usedTables.add(lower);
+              if (!Array.isArray(table.fields) || table.fields.length === 0) {
+                throw new Error(`表 "${tableName}" 至少需要一列`);
+              }
+              const fields = [];
+              const seenFields = new Set();
+              table.fields.forEach((field, fieldIndex) => {
+                const clean = String(field === undefined || field === null ? "" : field).trim();
+                if (!clean) throw new Error(`表 "${tableName}" 第 ${fieldIndex + 1} 列缺少列名`);
+                if (clean === "__proto__") throw new Error(`表 "${tableName}" 的列名 "__proto__" 不可用`);
+                if (seenFields.has(clean)) throw new Error(`表 "${tableName}" 的列名 "${clean}" 重复`);
+                seenFields.add(clean);
+                fields.push(clean);
+              });
+              if (!Array.isArray(table.rows)) throw new Error(`表 "${tableName}" 的数据行格式无效`);
+              const rows = table.rows.map((row, rowIndex) => {
+                if (!row || typeof row !== "object" || Array.isArray(row)) {
+                  throw new Error(`表 "${tableName}" 第 ${rowIndex + 1} 行格式无效`);
+                }
+                Object.keys(row).forEach((key) => {
+                  if (!seenFields.has(key)) {
+                    let extra = "";
+                    try {
+                      extra = this._cellText(row[key]);
+                    } catch (e) {
+                      throw new Error(`表 "${tableName}" 第 ${rowIndex + 1} 行包含无法保存的值`);
+                    }
+                    if (extra !== "") {
+                      throw new Error(`表 "${tableName}" 第 ${rowIndex + 1} 行包含未定义列 "${key}"`);
+                    }
+                  }
+                });
+                const out = {};
+                fields.forEach((field) => {
+                  try {
+                    out[field] = this._cellText(row[field]);
+                  } catch (e) {
+                    throw new Error(`表 "${tableName}" 第 ${rowIndex + 1} 行包含无法保存的值`);
+                  }
+                });
+                return out;
+              });
+              return { name: tableName, fields, rows };
+            });
+            const updatedAt = typeof raw.updatedAt === "string" && raw.updatedAt ? raw.updatedAt : new Date().toISOString();
+            return {
+              schema: 1,
+              id: typeof raw.id === "string" && raw.id ? raw.id : this._newId(),
+              name,
+              updatedAt,
+              tables,
+            };
+          },
+
+          _metaFromDataset: function (dataset) {
+            const rowCount = dataset.tables.reduce((sum, t) => sum + t.rows.length, 0);
+            return {
+              id: dataset.id,
+              name: dataset.name,
+              updatedAt: dataset.updatedAt,
+              tableCount: dataset.tables.length,
+              rowCount,
+            };
+          },
+
+          _dataKey: function (id) {
+            return this.DATA_PREFIX + id;
+          },
+
+          _metaKey: function (id) {
+            return this.META_PREFIX + id;
+          },
+
+          list: async function () {
+            const keys = await idbKeyval.keys();
+            const dataIds = new Set();
+            const metaIds = new Set();
+            keys.forEach((key) => {
+              if (typeof key !== "string") return;
+              if (key.startsWith(this.DATA_PREFIX)) dataIds.add(key.slice(this.DATA_PREFIX.length));
+              else if (key.startsWith(this.META_PREFIX)) metaIds.add(key.slice(this.META_PREFIX.length));
+            });
+            const metas = [];
+            for (const id of [...metaIds]) {
+              const meta = await idbKeyval.get(this._metaKey(id));
+              if (dataIds.has(id) && meta) {
+                metas.push(meta);
+              } else {
+                await idbKeyval.del(this._metaKey(id));
+              }
+            }
+            for (const id of [...dataIds]) {
+              if (metaIds.has(id)) continue;
+              const dataset = await idbKeyval.get(this._dataKey(id));
+              if (!dataset) continue;
+              try {
+                const normalized = this.validateDataset(dataset);
+                const meta = this._metaFromDataset(normalized);
+                await idbKeyval.set(this._metaKey(id), meta);
+                metas.push(meta);
+              } catch (e) {
+                console.warn("无法识别本地数据记录", id, e);
+              }
+            }
+            return metas.sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
+          },
+
+          load: async function (id) {
+            if (!id) return null;
+            const raw = await idbKeyval.get(this._dataKey(id));
+            if (!raw) return null;
+            return this.validateDataset(raw);
+          },
+
+          saveDataset: async function (raw) {
+            const dataset = this.validateDataset(raw);
+            dataset.updatedAt = new Date().toISOString();
+            await idbKeyval.set(this._dataKey(dataset.id), dataset);
+            await idbKeyval.set(this._metaKey(dataset.id), this._metaFromDataset(dataset));
+            return this._clone(dataset);
+          },
+
+          removeDataset: async function (id) {
+            await idbKeyval.del(this._dataKey(id));
+            await idbKeyval.del(this._metaKey(id));
+          },
+
+          toWorkbook: function (dataset) {
+            const workbook = { SheetNames: [], Sheets: {} };
+            (dataset.tables || []).forEach((table) => {
+              const worksheet = {};
+              table.fields.forEach((field, col) => {
+                worksheet[XLSX.utils.encode_cell({ r: 0, c: col })] = { t: "s", v: String(field) };
+              });
+              table.rows.forEach((row, rowIndex) => {
+                table.fields.forEach((field, col) => {
+                  worksheet[XLSX.utils.encode_cell({ r: rowIndex + 1, c: col })] = {
+                    t: "s",
+                    v: this._cellText(row[field]),
+                  };
+                });
+              });
+              worksheet["!ref"] = XLSX.utils.encode_range({
+                s: { r: 0, c: 0 },
+                e: { r: Math.max(0, table.rows.length), c: Math.max(0, table.fields.length - 1) },
+              });
+              workbook.SheetNames.push(table.name);
+              workbook.Sheets[table.name] = worksheet;
+            });
+            return workbook;
+          },
+
+          fromWorkbook: function (workbook, fileName) {
+            const tables = [];
+            let skipped = 0;
+            const usedTables = new Set();
+            (workbook?.SheetNames || []).forEach((sheetName) => {
+              const worksheet = workbook.Sheets?.[sheetName];
+              if (!worksheet || !worksheet["!ref"]) {
+                skipped++;
+                return;
+              }
+              let sourceRows;
+              let headerRow;
+              try {
+                sourceRows = XLSX.utils.sheet_to_json(worksheet, {
+                  raw: false,
+                  dateNF: "yyyy-mm-dd",
+                  defval: "",
+                });
+                headerRow =
+                  XLSX.utils.sheet_to_json(worksheet, {
+                    header: 1,
+                    raw: false,
+                    dateNF: "yyyy-mm-dd",
+                    defval: "",
+                  })[0] || [];
+              } catch (e) {
+                skipped++;
+                return;
+              }
+              const sourceKeys = [];
+              const keyToField = new Map();
+              const fields = [];
+              const usedFields = new Set();
+              const addKey = (key) => {
+                if (keyToField.has(key)) return;
+                const base = String(key).trim() || `列${fields.length + 1}`;
+                let candidate = base;
+                let n = 2;
+                while (usedFields.has(candidate) || candidate === "__proto__") candidate = `${base}_${n++}`;
+                usedFields.add(candidate);
+                fields.push(candidate);
+                sourceKeys.push(key);
+                keyToField.set(key, candidate);
+              };
+              sourceRows.forEach((row) => Object.keys(row).forEach(addKey));
+              if (fields.length === 0) {
+                this._normalizeFieldNames(headerRow).forEach((field) => {
+                  if (field === "__proto__" || usedFields.has(field)) return;
+                  usedFields.add(field);
+                  fields.push(field);
+                });
+              }
+              if (fields.length === 0) {
+                skipped++;
+                return;
+              }
+              const rows = sourceRows.map((sourceRow) => {
+                const out = {};
+                fields.forEach((field, index) => {
+                  const key = sourceKeys[index];
+                  out[field] = this._cellText(key === undefined ? "" : sourceRow[key]);
+                });
+                return out;
+              });
+              const tableName = this._makeTableName(sheetName, usedTables);
+              usedTables.add(tableName.toLowerCase());
+              tables.push({ name: tableName, fields, rows });
+            });
+            const base = String(fileName || "本地数据").replace(/\.[^.]+$/, "").trim() || "本地数据";
+            return { name: base, tables, skipped };
+          },
+
+          parseDelimited: function (text) {
+            let source = String(text === undefined || text === null ? "" : text).replace(/^\uFEFF/, "");
+            source = source.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+            if (!source) return [];
+            const firstLine = source.split("\n")[0] || "";
+            const tabCount = (firstLine.match(/\t/g) || []).length;
+            const commaCount = (firstLine.match(/,/g) || []).length;
+            const semicolonCount = (firstLine.match(/;/g) || []).length;
+            let delimiter = "\t";
+            if (tabCount === 0) {
+              if (commaCount >= semicolonCount && commaCount > 0) delimiter = ",";
+              else if (semicolonCount > 0) delimiter = ";";
+            } else if (commaCount > tabCount && commaCount >= semicolonCount) {
+              delimiter = ",";
+            }
+            const rows = [];
+            let row = [];
+            let cell = "";
+            let inQuotes = false;
+            for (let i = 0; i < source.length; i++) {
+              const ch = source[i];
+              if (inQuotes) {
+                if (ch === '"') {
+                  if (source[i + 1] === '"') {
+                    cell += '"';
+                    i++;
+                  } else {
+                    inQuotes = false;
+                  }
+                } else {
+                  cell += ch;
+                }
+                continue;
+              }
+              if (ch === '"' && cell === "") {
+                inQuotes = true;
+              } else if (ch === delimiter) {
+                row.push(cell);
+                cell = "";
+              } else if (ch === "\n") {
+                row.push(cell);
+                rows.push(row);
+                row = [];
+                cell = "";
+              } else {
+                cell += ch;
+              }
+            }
+            if (cell !== "" || row.length > 0) {
+              row.push(cell);
+              rows.push(row);
+            }
+            return rows;
+          },
+
+          _trimMatrix: function (matrix) {
+            const rows = (matrix || []).map((row) => row.map((cell) => String(cell === undefined || cell === null ? "" : cell)));
+            while (rows.length && rows[rows.length - 1].every((cell) => cell.trim() === "")) rows.pop();
+            let maxCols = rows.reduce((max, row) => Math.max(max, row.length), 0);
+            while (maxCols > 0 && rows.every((row) => String(row[maxCols - 1] ?? "").trim() === "")) maxCols--;
+            return rows.map((row) => row.slice(0, maxCols));
+          },
+
+          _tableFromMatrix: function (matrix) {
+            const rows = this._trimMatrix(matrix);
+            if (rows.length === 0) throw new Error("没有可导入的数据");
+            const maxCols = rows.reduce((max, row) => Math.max(max, row.length), 0);
+            if (maxCols === 0) throw new Error("没有可导入的数据");
+            const header = Array.from({ length: maxCols }, (_, index) => rows[0][index] ?? "");
+            const fields = this._normalizeFieldNames(header);
+            const dataRows = rows.slice(1).map((row) => {
+              const out = {};
+              fields.forEach((field, index) => {
+                out[field] = String(row[index] ?? "");
+              });
+              return out;
+            });
+            return { fields, rows: dataRows };
+          },
+
+          _uniqueTableName: function (base, tables, ignoreIndex) {
+            const used = new Set(tables.filter((_, i) => i !== ignoreIndex).map((t) => t.name.toLowerCase()));
+            let candidate = this._makeTableName(base, used);
+            let n = 2;
+            while (used.has(candidate.toLowerCase())) {
+              const suffix = `_${n++}`;
+              candidate = `${String(base).slice(0, 31 - suffix.length)}${suffix}`;
+            }
+            return candidate;
+          },
+
+          _currentTable: function () {
+            const state = this._getState();
+            if (!state.draft) return null;
+            const tables = state.draft.tables;
+            if (state.tableIndex < 0 || state.tableIndex >= tables.length) state.tableIndex = 0;
+            return tables[state.tableIndex] || null;
+          },
+
+          _markDirty: function (structural) {
+            const state = this._getState();
+            state.dirty = true;
+            if (structural) state.structural = true;
+            this._syncDirtyLabel();
+          },
+
+          _syncDirtyLabel: function () {
+            const ui = this._getUI();
+            if (!ui.dirtyLabel) return;
+            ui.dirtyLabel.classList.toggle("hidden", !this._getState().dirty);
+          },
+
+          _setView: function (view) {
+            const ui = this._getUI();
+            const state = this._getState();
+            state.view = view;
+            if (ui.listView) ui.listView.classList.toggle("hidden", view !== "list");
+            if (ui.editView) {
+              ui.editView.classList.toggle("hidden", view !== "edit");
+              ui.editView.classList.toggle("flex", view === "edit");
+            }
+          },
+
+          _resetState: function () {
+            this._state = {
+              view: "list",
+              list: [],
+              draft: null,
+              tableIndex: 0,
+              page: 0,
+              dirty: false,
+              structural: false,
+              isNew: false,
+            };
+          },
+
+          openManager: async function () {
+            this._ensureBound();
+            this._getState();
+            this._setView("list");
+            App.ui.showModal("localDataModal");
+            await this._refreshList();
+          },
+
+          editActiveDataset: async function () {
+            const id = App.state.dataSource.datasetId;
+            if (App.state.dataSource.sourceKind !== "local" || !id) return;
+            this._ensureBound();
+            App.ui.showModal("localDataModal");
+            await this.editDataset(id);
+          },
+
+          requestClose: function () {
+            const state = this._getState();
+            if (state.view === "edit" && state.dirty) {
+              if (!window.confirm("有未保存的修改，确定放弃并关闭吗？")) return;
+            }
+            this._hideTextImport();
+            this._resetState();
+            App.ui.hideModal("localDataModal");
+          },
+
+          backToList: async function () {
+            const state = this._getState();
+            if (state.view === "edit" && state.dirty) {
+              if (!window.confirm("有未保存的修改，确定放弃并返回列表吗？")) return;
+            }
+            this._hideTextImport();
+            this._resetState();
+            this._setView("list");
+            await this._refreshList();
+          },
+
+          _showList: async function () {
+            this._hideTextImport();
+            this._resetState();
+            this._setView("list");
+            await this._refreshList();
+          },
+
+          _refreshList: async function () {
+            const ui = this._getUI();
+            if (!ui.list) return;
+            ui.list.innerHTML = '<div class="text-center text-xs text-slate-400 py-12">正在读取本地数据…</div>';
+            try {
+              const metas = await this.list();
+              this._getState().list = metas;
+              this._renderList(metas);
+            } catch (e) {
+              console.error(e);
+              ui.list.innerHTML = '<div class="text-center text-xs text-red-500 py-12">读取本地数据失败</div>';
+              Utils.toast("读取本地数据失败", "error");
+            }
+          },
+
+          _renderList: function (metas) {
+            const ui = this._getUI();
+            if (!metas.length) {
+              ui.list.innerHTML =
+                '<div class="text-center text-xs text-slate-400 py-14">还没有本地数据源，点击“新建数据表”开始录入。</div>';
+              return;
+            }
+            const activeId = App.state.dataSource.sourceKind === "local" ? App.state.dataSource.datasetId : "";
+            ui.list.innerHTML = metas
+              .map((meta) => {
+                const isActive = meta.id === activeId;
+                const updated = meta.updatedAt ? new Date(meta.updatedAt) : null;
+                const updatedText =
+                  updated && !isNaN(updated.getTime())
+                    ? updated.toLocaleString("zh-CN", {
+                        year: "numeric",
+                        month: "2-digit",
+                        day: "2-digit",
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })
+                    : "";
+                return `<div class="rounded-lg border ${isActive ? "border-green-300 bg-green-50/40" : "border-slate-200 bg-white"} px-4 py-3 flex items-center gap-3">
+                  <div class="w-9 h-9 rounded-lg ${isActive ? "bg-green-100 text-green-700" : "bg-slate-100 text-slate-500"} flex items-center justify-center shrink-0">
+                    <i class="ph ph-table text-lg"></i>
+                  </div>
+                  <div class="min-w-0 flex-1">
+                    <div class="flex items-center gap-2">
+                      <span class="text-sm font-bold text-slate-700 truncate">${Utils.escapeHtml(meta.name)}</span>
+                      ${isActive ? '<span class="text-[10px] px-1.5 py-0.5 rounded-full bg-green-600 text-white shrink-0">正在使用</span>' : ""}
+                    </div>
+                    <div class="text-[11px] text-slate-400 mt-1">${Number(meta.tableCount) || 0} 张表 · ${Number(meta.rowCount) || 0} 行${updatedText ? ` · 更新于 ${updatedText}` : ""}</div>
+                  </div>
+                  <div class="flex items-center gap-1.5 shrink-0">
+                    <button data-action="use" data-id="${Utils.escapeHtml(meta.id)}" class="px-2.5 py-1.5 rounded bg-slate-800 text-white hover:bg-slate-700 text-xs font-medium">${isActive ? "重新载入" : "使用"}</button>
+                    <button data-action="edit" data-id="${Utils.escapeHtml(meta.id)}" class="px-2.5 py-1.5 rounded border border-slate-200 text-slate-600 hover:bg-slate-50 text-xs">编辑</button>
+                    <button data-action="json" data-id="${Utils.escapeHtml(meta.id)}" class="px-2.5 py-1.5 rounded border border-slate-200 text-slate-600 hover:bg-slate-50 text-xs" title="导出 JSON 备份">JSON</button>
+                    <button data-action="excel" data-id="${Utils.escapeHtml(meta.id)}" class="px-2.5 py-1.5 rounded border border-slate-200 text-slate-600 hover:bg-slate-50 text-xs" title="导出 Excel">Excel</button>
+                    <button data-action="delete" data-id="${Utils.escapeHtml(meta.id)}" class="w-7 h-7 rounded border border-slate-200 text-slate-400 hover:text-red-600 hover:border-red-200 flex items-center justify-center" title="删除">
+                      <i class="ph ph-trash"></i>
+                    </button>
+                  </div>
+                </div>`;
+              })
+              .join("");
+          },
+
+          _onListAction: async function (action, id) {
+            const state = this._getState();
+            const meta = state.list.find((m) => m.id === id);
+            if (!meta) return;
+            try {
+              if (action === "use") {
+                const ok = await App.dataSource.loadLocalDataset(id);
+                if (ok) {
+                  this._resetState();
+                  App.ui.hideModal("localDataModal");
+                }
+              } else if (action === "edit") {
+                await this.editDataset(id);
+              } else if (action === "json") {
+                await this.exportDatasetJSON(id);
+              } else if (action === "excel") {
+                await this.exportDatasetExcel(id);
+              } else if (action === "delete") {
+                const isActive = App.state.dataSource.sourceKind === "local" && App.state.dataSource.datasetId === id;
+                const message = isActive
+                  ? `“${meta.name}”正在使用，删除后会清空当前数据源和批量页，确定删除吗？`
+                  : `确定删除“${meta.name}”吗？此操作不能撤销。`;
+                if (!window.confirm(message)) return;
+                await this.removeDataset(id);
+                if (isActive) await App.dataSource.close();
+                await this._refreshList();
+                Utils.toast("已删除本地数据表", "success");
+              }
+            } catch (e) {
+              console.error(e);
+              Utils.toast(e.message || "操作失败", "error");
+            }
+          },
+
+          newDataset: async function () {
+            const metas = await this.list().catch(() => []);
+            const state = this._getState();
+            state.draft = {
+              schema: 1,
+              id: this._newId(),
+              name: this._uniqueDatasetName("未命名数据表", metas),
+              updatedAt: new Date().toISOString(),
+              tables: [{ name: "表1", fields: ["字段1"], rows: [] }],
+            };
+            state.tableIndex = 0;
+            state.page = 0;
+            state.dirty = false;
+            state.structural = false;
+            state.isNew = true;
+            this._setView("edit");
+            this._renderEditor();
+          },
+
+          editDataset: async function (id) {
+            try {
+              const dataset = await this.load(id);
+              if (!dataset) {
+                Utils.toast("找不到该本地数据表", "error");
+                return;
+              }
+              const state = this._getState();
+              state.draft = dataset;
+              state.tableIndex = 0;
+              state.page = 0;
+              state.dirty = false;
+              state.structural = false;
+              state.isNew = false;
+              this._hideTextImport();
+              this._setView("edit");
+              this._renderEditor();
+            } catch (e) {
+              console.error(e);
+              Utils.toast(e.message || "读取本地数据表失败", "error");
+            }
+          },
+
+          _renderEditor: function () {
+            const ui = this._getUI();
+            const state = this._getState();
+            const draft = state.draft;
+            if (!draft) return;
+            ui.nameInput.value = draft.name;
+            this._syncDirtyLabel();
+            this._renderTabs();
+            this._renderGrid();
+          },
+
+          _renderTabs: function () {
+            const ui = this._getUI();
+            const state = this._getState();
+            const draft = state.draft;
+            const tabs = draft.tables
+              .map((table, index) => {
+                const active = index === state.tableIndex;
+                return `<button data-table-index="${index}" class="px-3 py-2 text-xs border-b-2 whitespace-nowrap transition ${active ? "border-red-500 text-red-600 font-bold" : "border-transparent text-slate-500 hover:text-slate-700"}">${Utils.escapeHtml(table.name)}</button>`;
+              })
+              .join("");
+            ui.tabs.innerHTML = `${tabs}<button onclick="App.localData.addTable()" class="px-3 py-2 text-xs text-slate-400 hover:text-red-600 whitespace-nowrap"><i class="ph ph-plus"></i> 添加表</button>`;
+          },
+
+          _renderGrid: function () {
+            const ui = this._getUI();
+            const state = this._getState();
+            const table = this._currentTable();
+            if (!table) return;
+            const totalPages = Math.max(1, Math.ceil(table.rows.length / this.PAGE_SIZE));
+            if (state.page < 0) state.page = 0;
+            if (state.page >= totalPages) state.page = totalPages - 1;
+            const start = state.page * this.PAGE_SIZE;
+            const end = Math.min(table.rows.length, start + this.PAGE_SIZE);
+            const header = table.fields
+              .map(
+                (field, col) =>
+                  `<th><div class="local-field-head"><input class="local-field-input" data-field-input data-col="${col}" value="${Utils.escapeHtml(field)}" title="点击修改列名" /><button class="local-grid-icon-btn" data-grid-action="delete-col" data-col="${col}" title="删除列"><i class="ph ph-x text-xs"></i></button></div></th>`,
+              )
+              .join("");
+            let body = "";
+            for (let r = start; r < end; r++) {
+              const row = table.rows[r] || {};
+              const cells = table.fields
+                .map(
+                  (field, col) =>
+                    `<td><input class="local-cell-input" data-cell-row="${r}" data-col="${col}" value="${Utils.escapeHtml(row[field] ?? "")}" autocomplete="off" /></td>`,
+                )
+                .join("");
+              body += `<tr><td class="local-rownum">${r + 1}</td>${cells}<td><button class="local-grid-icon-btn" data-grid-action="delete-row" data-row="${r}" title="删除行"><i class="ph ph-trash text-xs"></i></button></td></tr>`;
+            }
+            if (!body) {
+              body = `<tr><td class="local-rownum">-</td><td colspan="${table.fields.length + 1}" class="px-4 py-8 text-center text-xs text-slate-400">此表还没有数据，点击“添加行”或在单元格粘贴内容。</td></tr>`;
+            }
+            ui.gridWrap.innerHTML = `<table class="local-data-grid"><thead><tr><th class="local-rownum">#</th>${header}<th></th></tr></thead><tbody>${body}</tbody></table>`;
+            ui.pageInfo.textContent = `第 ${state.page + 1} / ${totalPages} 页`;
+            ui.prevPage.disabled = state.page <= 0;
+            ui.nextPage.disabled = state.page >= totalPages - 1;
+            ui.prevPage.classList.toggle("opacity-40", state.page <= 0);
+            ui.nextPage.classList.toggle("opacity-40", state.page >= totalPages - 1);
+          },
+
+          changePage: function (delta) {
+            const table = this._currentTable();
+            if (!table) return;
+            const totalPages = Math.max(1, Math.ceil(table.rows.length / this.PAGE_SIZE));
+            const next = Math.min(totalPages - 1, Math.max(0, this._getState().page + delta));
+            this._getState().page = next;
+            this._renderGrid();
+          },
+
+          addTable: function () {
+            const state = this._getState();
+            if (!state.draft) return;
+            const base = `表${state.draft.tables.length + 1}`;
+            const name = this._uniqueTableName(base, state.draft.tables, -1);
+            state.draft.tables.push({ name, fields: ["字段1"], rows: [] });
+            state.tableIndex = state.draft.tables.length - 1;
+            state.page = 0;
+            this._markDirty(true);
+            this._renderEditor();
+          },
+
+          renameTable: function () {
+            const table = this._currentTable();
+            const state = this._getState();
+            if (!table) return;
+            const input = window.prompt("输入新的表名（1–31 个字符，不含 []:*?/\\）", table.name);
+            if (input === null) return;
+            const name = input.trim();
+            if (!name) return Utils.toast("表名不能为空", "error");
+            if (name.length > 31) return Utils.toast("表名不能超过 31 个字符", "error");
+            if (/[\[\]:*?\/\\\x00-\x1f]/.test(name)) return Utils.toast("表名包含不允许的字符", "error");
+            const exists = state.draft.tables.some(
+              (t, index) => index !== state.tableIndex && t.name.toLowerCase() === name.toLowerCase(),
+            );
+            if (exists) return Utils.toast("表名已存在", "error");
+            if (name === table.name) return;
+            table.name = name;
+            this._markDirty(true);
+            this._renderEditor();
+          },
+
+          deleteTable: function () {
+            const state = this._getState();
+            if (!state.draft) return;
+            if (state.draft.tables.length <= 1) {
+              Utils.toast("至少保留一张表", "error");
+              return;
+            }
+            const table = this._currentTable();
+            if (!table) return;
+            if (!window.confirm(`确定删除表“${table.name}”及其全部数据吗？`)) return;
+            state.draft.tables.splice(state.tableIndex, 1);
+            state.tableIndex = Math.min(state.tableIndex, state.draft.tables.length - 1);
+            state.page = 0;
+            this._markDirty(true);
+            this._renderEditor();
+          },
+
+          addRow: function () {
+            const table = this._currentTable();
+            if (!table) return;
+            const row = {};
+            table.fields.forEach((field) => {
+              row[field] = "";
+            });
+            table.rows.push(row);
+            this._getState().page = Math.floor((table.rows.length - 1) / this.PAGE_SIZE);
+            this._markDirty(true);
+            this._renderGrid();
+          },
+
+          addField: function () {
+            const table = this._currentTable();
+            if (!table) return;
+            const name = this._uniqueFieldName(`字段${table.fields.length + 1}`, table.fields);
+            table.fields.push(name);
+            table.rows.forEach((row) => {
+              row[name] = "";
+            });
+            this._markDirty(true);
+            this._renderGrid();
+          },
+
+          _renameField: function (col, raw) {
+            const table = this._currentTable();
+            if (!table || !table.fields[col]) return;
+            const oldName = table.fields[col];
+            const name = String(raw === undefined || raw === null ? "" : raw).trim();
+            if (name === oldName) return;
+            if (!name) {
+              Utils.toast("列名不能为空", "error");
+              this._renderGrid();
+              return;
+            }
+            if (name === "__proto__" || table.fields.some((field, index) => index !== col && field === name)) {
+              Utils.toast("列名重复或不可用", "error");
+              this._renderGrid();
+              return;
+            }
+            table.rows = table.rows.map((row) => {
+              const next = {};
+              table.fields.forEach((field, index) => {
+                next[index === col ? name : field] = row[field] ?? "";
+              });
+              return next;
+            });
+            table.fields[col] = name;
+            this._markDirty(true);
+            this._renderGrid();
+          },
+
+          _deleteField: function (col) {
+            const table = this._currentTable();
+            if (!table || !table.fields[col]) return;
+            if (table.fields.length <= 1) {
+              Utils.toast("每张表至少保留一列", "error");
+              return;
+            }
+            if (!window.confirm(`确定删除列“${table.fields[col]}”及其整列数据吗？`)) return;
+            const field = table.fields[col];
+            table.fields.splice(col, 1);
+            table.rows.forEach((row) => {
+              delete row[field];
+            });
+            this._markDirty(true);
+            this._renderGrid();
+          },
+
+          _deleteRow: function (rowIndex) {
+            const table = this._currentTable();
+            if (!table || !table.rows[rowIndex]) return;
+            const row = table.rows[rowIndex];
+            const hasContent = table.fields.some((field) => String(row[field] ?? "") !== "");
+            if (hasContent && !window.confirm(`确定删除第 ${rowIndex + 1} 行吗？`)) return;
+            table.rows.splice(rowIndex, 1);
+            const totalPages = Math.max(1, Math.ceil(table.rows.length / this.PAGE_SIZE));
+            this._getState().page = Math.min(this._getState().page, totalPages - 1);
+            this._markDirty(true);
+            this._renderGrid();
+          },
+
+          _onGridPaste: function (e) {
+            const input = e.target.closest("[data-cell-row]");
+            if (!input || !this._state || !this._state.draft) return;
+            const text = e.clipboardData ? e.clipboardData.getData("text/plain") : "";
+            if (!text || (!text.includes("\t") && !text.includes("\n") && !text.includes("\r"))) return;
+            const matrix = this._trimMatrix(this.parseDelimited(text));
+            if (!matrix.length) return;
+            e.preventDefault();
+            const table = this._currentTable();
+            if (!table) return;
+            const startRow = parseInt(input.dataset.cellRow, 10) || 0;
+            const startCol = parseInt(input.dataset.col, 10) || 0;
+            const oldRowCount = table.rows.length;
+            const oldFieldCount = table.fields.length;
+            const width = matrix.reduce((max, row) => Math.max(max, row.length), 0);
+            for (let c = table.fields.length; c < startCol + width; c++) {
+              table.fields.push(this._uniqueFieldName(`字段${table.fields.length + 1}`, table.fields));
+            }
+            table.rows.forEach((row) => {
+              table.fields.forEach((field) => {
+                if (!(field in row)) row[field] = "";
+              });
+            });
+            while (table.rows.length < startRow + matrix.length) {
+              const row = {};
+              table.fields.forEach((field) => {
+                row[field] = "";
+              });
+              table.rows.push(row);
+            }
+            matrix.forEach((cells, r) => {
+              cells.forEach((value, c) => {
+                const colIndex = startCol + c;
+                if (table.fields[colIndex]) table.rows[startRow + r][table.fields[colIndex]] = value;
+              });
+            });
+            this._getState().page = Math.floor(startRow / this.PAGE_SIZE);
+            this._markDirty(table.rows.length > oldRowCount || table.fields.length > oldFieldCount);
+            this._renderGrid();
+          },
+
+          showTextImport: function () {
+            const ui = this._getUI();
+            if (!ui.textPanel) return;
+            ui.gridSection.classList.add("hidden");
+            ui.textPanel.classList.remove("hidden");
+            ui.textPanel.classList.add("flex");
+            ui.textInput.value = "";
+            setTimeout(() => ui.textInput.focus(), 0);
+          },
+
+          _hideTextImport: function () {
+            const ui = this._getUI();
+            if (!ui.textPanel) return;
+            if (ui.textPanel.classList.contains("hidden")) return;
+            ui.textPanel.classList.add("hidden");
+            ui.textPanel.classList.remove("flex");
+            ui.gridSection.classList.remove("hidden");
+          },
+
+          hideTextImport: function () {
+            this._hideTextImport();
+          },
+
+          applyTextImport: function () {
+            const ui = this._getUI();
+            const table = this._currentTable();
+            if (!table) return;
+            try {
+              const parsed = this._tableFromMatrix(this.parseDelimited(ui.textInput.value));
+              if (table.rows.length > 0 && !window.confirm("导入会替换当前表的字段和全部数据，确定继续吗？")) return;
+              table.fields = parsed.fields;
+              table.rows = parsed.rows;
+              this._getState().page = 0;
+              this._markDirty(true);
+              this._hideTextImport();
+              this._renderEditor();
+              Utils.toast(`已导入 ${parsed.rows.length} 行，保存后生效`);
+            } catch (e) {
+              Utils.toast(e.message || "文本解析失败", "error");
+            }
+          },
+
+          saveDraft: async function () {
+            if (this._saving) return;
+            const ui = this._getUI();
+            const state = this._getState();
+            if (!state.draft) return;
+            state.draft.name = ui.nameInput.value;
+            let dataset;
+            try {
+              dataset = this.validateDataset(state.draft);
+            } catch (e) {
+              Utils.toast(e.message || "数据表内容无效", "error");
+              return;
+            }
+            const activeId = App.state.dataSource.sourceKind === "local" ? App.state.dataSource.datasetId : "";
+            if (activeId === dataset.id && state.structural && !App.state.dataSource.identityField) {
+              if (
+                !window.confirm(
+                  "当前数据表正在使用，且未设置唯一标识字段。插入、删除行或修改表结构后，按行号保存的手工修改可能对应到其他记录。确定保存吗？",
+                )
+              ) {
+                return;
+              }
+            }
+            this._saving = true;
+            try {
+              await this.saveDataset(dataset);
+              if (activeId === dataset.id) {
+                const reloaded = await App.dataSource.reloadLocalDataset(dataset.id);
+                if (!reloaded) Utils.toast("已保存，但重新载入数据源失败", "error");
+              }
+              state.dirty = false;
+              state.structural = false;
+              this._syncDirtyLabel();
+              const wasNew = state.isNew;
+              await this._showList();
+              Utils.toast(wasNew ? "已创建本地数据表" : "本地数据表已保存", "success");
+            } catch (e) {
+              console.error(e);
+              Utils.toast(`保存失败：${e.message || "IndexedDB 写入失败"}`, "error");
+            } finally {
+              this._saving = false;
+            }
+          },
+
+          saveActiveExcelAsLocal: async function () {
+            if (this._savingAsLocal) return;
+            const source = App.state.dataSource;
+            if (!source.isActive || !source.workbook) {
+              Utils.toast("请先打开 Excel 文件", "error");
+              return;
+            }
+            if (source.sourceKind === "local") {
+              Utils.toast("当前已经是本地数据源", "info");
+              return;
+            }
+            this._savingAsLocal = true;
+            try {
+              const converted = this.fromWorkbook(source.workbook, source.fileName);
+              if (!converted.tables.length) {
+                Utils.toast("没有可保存的工作表", "error");
+                return;
+              }
+              const metas = await this.list();
+              const dataset = this.validateDataset({
+                id: this._newId(),
+                name: this._uniqueDatasetName(`${converted.name}（本地）`, metas),
+                tables: converted.tables,
+              });
+              await this.saveDataset(dataset);
+              const sheet = source.currentSheet;
+              const reloaded = await App.dataSource.loadLocalDataset(dataset.id, {
+                sheet,
+                preserveIndex: true,
+              });
+              if (!reloaded) {
+                Utils.toast("已另存为本地数据源，但切换数据源失败", "error");
+                return;
+              }
+              Utils.toast(
+                converted.skipped > 0
+                  ? `已另存为本地数据源，跳过 ${converted.skipped} 张空表`
+                  : "已另存为本地数据源",
+                "success",
+              );
+            } catch (e) {
+              console.error(e);
+              Utils.toast(`另存失败：${e.message || "无法保存"}`, "error");
+            } finally {
+              this._savingAsLocal = false;
+            }
+          },
+
+          _safeFileName: function (name) {
+            return String(name || "本地数据").replace(/[\\/:*?"<>|]/g, "_").slice(0, 80) || "本地数据";
+          },
+
+          _downloadJSON: function (datasets, fileName) {
+            const payload = {
+              format: "paperstudio-local-datasets",
+              version: 1,
+              exportedAt: new Date().toISOString(),
+              datasets,
+            };
+            const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
+            App.io._downloadBlob(blob, fileName);
+          },
+
+          exportDatasetJSON: async function (id) {
+            const dataset = await this.load(id);
+            if (!dataset) return Utils.toast("找不到该本地数据表", "error");
+            this._downloadJSON([dataset], `${this._safeFileName(dataset.name)}.json`);
+            Utils.toast("JSON 备份已导出", "success");
+          },
+
+          exportDatasetExcel: async function (id) {
+            const dataset = await this.load(id);
+            if (!dataset) return Utils.toast("找不到该本地数据表", "error");
+            const workbook = this.toWorkbook(dataset);
+            const data = XLSX.write(workbook, { bookType: "xlsx", type: "array" });
+            App.io._downloadBlob(
+              new Blob([data], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }),
+              `${this._safeFileName(dataset.name)}.xlsx`,
+            );
+            Utils.toast("Excel 已导出", "success");
+          },
+
+          exportAll: async function () {
+            try {
+              const metas = await this.list();
+              if (!metas.length) {
+                Utils.toast("还没有可导出的本地数据", "info");
+                return;
+              }
+              const datasets = [];
+              for (const meta of metas) {
+                const dataset = await this.load(meta.id);
+                if (dataset) datasets.push(dataset);
+              }
+              if (!datasets.length) {
+                Utils.toast("没有可导出的完整数据", "error");
+                return;
+              }
+              this._downloadJSON(datasets, `PaperStudio_本地数据备份_${Date.now()}.json`);
+              Utils.toast(`已导出 ${datasets.length} 个本地数据表`, "success");
+            } catch (e) {
+              console.error(e);
+              Utils.toast("导出备份失败", "error");
+            }
+          },
+
+          importBackup: async function () {
+            let handle;
+            try {
+              [handle] = await window.showOpenFilePicker({
+                types: [{ description: "JSON 备份", accept: { "application/json": [".json"] } }],
+                multiple: false,
+              });
+            } catch (e) {
+              if (e && e.name === "AbortError") return;
+              console.error(e);
+              Utils.toast("无法选择备份文件", "error");
+              return;
+            }
+            try {
+              const file = await handle.getFile();
+              const parsed = JSON.parse(await file.text());
+              if (
+                !parsed ||
+                parsed.format !== "paperstudio-local-datasets" ||
+                parsed.version !== 1 ||
+                !Array.isArray(parsed.datasets)
+              ) {
+                throw new Error("不是有效的本地数据备份");
+              }
+              const existing = new Set((await this.list()).map((m) => m.id));
+              const datasets = parsed.datasets.map((raw) => {
+                const dataset = this.validateDataset(raw);
+                if (existing.has(dataset.id)) dataset.id = this._newId();
+                existing.add(dataset.id);
+                return dataset;
+              });
+              for (const dataset of datasets) {
+                await this.saveDataset(dataset);
+              }
+              await this._refreshList();
+              Utils.toast(`已导入 ${datasets.length} 个本地数据表`, "success");
+            } catch (e) {
+              console.error(e);
+              Utils.toast(e instanceof SyntaxError ? "备份文件不是有效的 JSON" : e.message || "导入失败", "error");
+            }
+          },
+        },
+
         dataSource: {
           _bindingRefreshTimer: null,
 
@@ -4175,6 +6022,8 @@
               const s = App.state.dataSource;
               s.fileHandle = handle;
               s.fileHandleId = handleId;
+              s.sourceKind = "excel";
+              s.datasetId = "";
               s.fileName = handle.name;
               s.workbook = workbook;
               s.sheetNames = validSheetNames;
@@ -4208,6 +6057,64 @@
               App.canvas.renderOnAddRemove = true;
               App.canvas.requestRenderAll();
             }
+          },
+
+          loadLocalDataset: async function (id, opts = {}) {
+            let dataset;
+            let workbook;
+            try {
+              dataset = await App.localData.load(id);
+              if (!dataset) {
+                Utils.toast("找不到该本地数据源", "error");
+                return false;
+              }
+              workbook = App.localData.toWorkbook(dataset);
+            } catch (e) {
+              console.error(e);
+              Utils.toast(e.message || "本地数据源无法读取", "error");
+              return false;
+            }
+
+            try {
+              App.batch.captureActive();
+              App.canvas.renderOnAddRemove = false;
+              this.closePrintRows();
+              const s = App.state.dataSource;
+              const sameDataset = s.sourceKind === "local" && s.datasetId === id;
+              const preferredSheet = opts.sheet || (sameDataset ? s.currentSheet : "");
+              s.fileHandle = null;
+              s.fileHandleId = null;
+              s.sourceKind = "local";
+              s.datasetId = id;
+              s.fileName = dataset.name;
+              s.workbook = workbook;
+              s.sheetNames = workbook.SheetNames.slice();
+              s.currentSheet = workbook.SheetNames.includes(preferredSheet) ? preferredSheet : workbook.SheetNames[0] || "";
+              s.isActive = true;
+              s.frozen = false;
+              if (!opts.preserveIndex && !sameDataset) App.state.currentDataIndex = 0;
+              this._sheetCache = {};
+              this.processCurrentSheet(true);
+              App.batch.invalidate();
+              if (App.state.paperType === "label" && App.state.label.mode === "preview") {
+                await App.label.renderPreview();
+              } else {
+                await this.renderPage(App.state.currentDataIndex || 0);
+              }
+              this.updateNavUI();
+              return true;
+            } catch (e) {
+              console.error(e);
+              Utils.toast("本地数据源加载失败", "error");
+              return false;
+            } finally {
+              App.canvas.renderOnAddRemove = true;
+              App.canvas.requestRenderAll();
+            }
+          },
+
+          reloadLocalDataset: async function (id) {
+            return this.loadLocalDataset(id, { preserveIndex: true });
           },
 
           processCurrentSheet: function (skipRender = false) {
@@ -4762,6 +6669,8 @@
             App.state.dataSource = {
               fileHandle: null,
               fileHandleId: null,
+              sourceKind: "",
+              datasetId: "",
               fileName: "",
               workbook: null,
               sheetNames: [],
@@ -4787,15 +6696,31 @@
             const sheetSel = document.getElementById("dsSheetSelect");
             const rowCount = document.getElementById("dsRowCount");
             const fieldList = document.getElementById("dsFieldList");
+            const warning = document.getElementById("dsMissingWarning");
             if (!s.isActive) {
               noData.classList.remove("hidden");
               loaded.classList.add("hidden");
+              if (warning) warning.classList.add("hidden");
               return;
             }
 
             noData.classList.add("hidden");
             loaded.classList.remove("hidden");
             loaded.classList.add("flex");
+            const isLocalSource = s.sourceKind === "local";
+            const sourceIcon = document.getElementById("dsSourceIcon");
+            if (sourceIcon) {
+              sourceIcon.className = isLocalSource
+                ? "ph ph-database text-blue-600 text-lg shrink-0"
+                : "ph ph-file-xls text-green-600 text-lg shrink-0";
+            }
+            const excelActions = document.getElementById("dsExcelActions");
+            const localEditBtn = document.getElementById("dsLocalEditBtn");
+            if (excelActions) excelActions.classList.toggle("hidden", isLocalSource);
+            if (localEditBtn) {
+              localEditBtn.classList.toggle("hidden", !isLocalSource);
+              localEditBtn.classList.toggle("flex", isLocalSource);
+            }
             fileNameEl.innerText = s.fileName;
             sheetSel.innerHTML = "";
             s.sheetNames.forEach((name) => {
@@ -4870,7 +6795,65 @@
                 fieldList.appendChild(li);
               });
             }
+            this.updateMissingBindingsWarning();
           },
+
+          updateMissingBindingsWarning: function () {
+            const warning = document.getElementById("dsMissingWarning");
+            if (!warning) return;
+            const s = App.state.dataSource;
+            if (!s.isActive || !s.workbook) {
+              warning.classList.add("hidden");
+              warning.textContent = "";
+              return;
+            }
+            const validBySheet = new Map();
+            const headersFor = (sheet) => {
+              if (validBySheet.has(sheet)) return validBySheet.get(sheet);
+              let headers = [];
+              if (sheet === s.currentSheet) {
+                headers = s.headers || [];
+              } else {
+                const ws = s.workbook.Sheets?.[sheet];
+                if (ws) {
+                  try {
+                    const first = XLSX.utils.sheet_to_json(ws, { header: 1 })[0] || [];
+                    headers = first.map((h) => String(h === undefined || h === null ? "" : h).trim());
+                  } catch (e) {}
+                }
+              }
+              const set = new Set(headers.filter(Boolean));
+              validBySheet.set(sheet, set);
+              return set;
+            };
+            const missing = [];
+            const seen = new Set();
+            const checkBinding = (binding) => {
+              if (!binding || binding.type !== "variable" || !binding.field) return;
+              const sheet = binding.sheet || s.currentSheet || "";
+              if (!s.sheetNames.includes(sheet) || !headersFor(sheet).has(binding.field)) {
+                const key = `${sheet}\u0000${binding.field}`;
+                if (seen.has(key)) return;
+                seen.add(key);
+                missing.push(sheet ? `${sheet} / ${binding.field}` : binding.field);
+              }
+            };
+            (App.canvas.getObjects() || []).forEach((obj) => {
+              checkBinding(obj.dataBinding);
+              if (obj.isTable && obj.tableData && Array.isArray(obj.tableData.cells)) {
+                obj.tableData.cells.flat().forEach((cell) => checkBinding(cell && cell.dataBinding));
+              }
+            });
+            if (!missing.length) {
+              warning.classList.add("hidden");
+              warning.textContent = "";
+              return;
+            }
+            const preview = missing.slice(0, 4).join("、");
+            warning.textContent = `当前数据源缺少这些绑定：${preview}${missing.length > 4 ? ` 等 ${missing.length} 项` : ""}。预览和打印时对应内容为空。`;
+            warning.classList.remove("hidden");
+          },
+
           setCopyField: function (value) {
             const s = App.state.dataSource;
 	            App.batch.captureActive();
@@ -5080,7 +7063,7 @@
                   });
                   hasNewData = true;
                 } else if (obj.isSerialNumber && obj.serialConfig) {
-                  newRaw = App.tools._formatSerialNumber(obj.serialConfig, rowIndex);
+                  newRaw = App.tools._formatSerialNumber(obj.serialConfig, rowIndex, App.tools._getLabelSerialRenderContext());
                   hasNewData = true;
                 } else if (obj.isDynamicDate && obj.dateConfig) {
                   newRaw = Utils.formatDate(new Date(), null, obj.dateConfig);
@@ -5331,6 +7314,7 @@
           refreshBindingState: function () {
             this._sheetCache = {};
             this.renderPage(App.state.currentDataIndex);
+            this.updateMissingBindingsWarning();
           },
 
           initAutoRefresh: function () {
@@ -5358,6 +7342,22 @@
           },
 
           syncFromProject: async function (meta) {
+            if (meta && meta.sourceKind === "local" && meta.datasetId) {
+              App.state.dataSource.currentSheet = meta.currentSheet || "";
+              try {
+                const loaded = await this.loadLocalDataset(meta.datasetId, {
+                  sheet: meta.currentSheet || "",
+                  preserveIndex: true,
+                });
+                if (!loaded) {
+                  this.close({ preserveCopyField: true, preserveBatch: true });
+                }
+              } catch (e) {
+                console.error(e);
+                this.close({ preserveCopyField: true, preserveBatch: true });
+              }
+              return;
+            }
             if (!meta || !meta.fileHandleId) {
 	              this.close({ preserveCopyField: true, preserveBatch: true });
               return;
@@ -5388,6 +7388,8 @@
             App.state.dataSource = {
               fileHandle: null,
               fileHandleId: "",
+              sourceKind: "frozen",
+              datasetId: "",
               fileName: frozen.fileName || "",
               workbook: null,
               sheetNames: Array.isArray(frozen.sheetNames) && frozen.sheetNames.length ? frozen.sheetNames.slice() : [sheet].filter(Boolean),
@@ -7872,18 +9874,50 @@
             return startStr.replace(regex, currentNumStr);
           },
 
-          _formatSerialNumber: function (config, index) {
+          // 标签模式的序列总数来自实际标签项（数据行、份数、打印记录选择之后的展开结果），
+          // 不再读取该模式下隐藏且不参与分页的 generateCount。其他纸张返回 null，保持原行为。
+          _getLabelSerialRenderContext: function (labelItems) {
+            if (App.state.paperType !== "label") return null;
+            const items = Array.isArray(labelItems) ? labelItems : App.dataSource.getLabelItems();
+            const lastItem = items.length ? items[items.length - 1] : null;
+            return {
+              items,
+              totalCount: Math.max(1, items.length),
+              lastIndex: lastItem ? Math.max(0, Number(lastItem.rowIndex) || 0) : 0,
+            };
+          },
+
+          _formatSerialNumber: function (config, index, serialContext) {
             const serialNumber = this._calculateSerialNumber(config, index);
             if (!config.showTotal) return serialNumber;
-            const total = this._serialTotalValue(config);
+            const total = this._serialTotalValue(config, serialContext);
             return serialNumber + (config.totalSeparator || "/") + total;
           },
 
-          _serialTotalValue: function (config) {
+          _serialTotalValue: function (config, serialContext) {
             if (config.totalMode === "endValue") {
-              return this._calculateSerialNumber(config, Math.max((config.generateCount || 1) - 1, 0));
+              const endIndex = serialContext ? serialContext.lastIndex : Math.max((config.generateCount || 1) - 1, 0);
+              return this._calculateSerialNumber(config, Math.max(endIndex, 0));
             }
+            if (serialContext) return serialContext.totalCount;
             return config.generateCount;
+          },
+
+          // 把新的序列规则应用到当前可见的标签克隆，保留选中状态，避免输入时逐字符全量重排。
+          _refreshLabelSerialObjects: function (templateId, config, serialContext) {
+            const tasks = [];
+            const instances = App.batch?.state?.instances || [];
+            App.canvas.getObjects().forEach((obj) => {
+              if (!obj || !obj.isSerialNumber) return;
+              if ((obj.templateObjectId || obj.id) !== templateId) return;
+              const instance = instances.find((item) => item.id === obj.batchInstanceId);
+              if (!instance) return;
+              obj.serialConfig = JSON.parse(JSON.stringify(config));
+              obj.rawContent = this._formatSerialNumber(obj.serialConfig, instance.source?.rowIndex || 0, serialContext);
+              const task = App.content.render(obj);
+              if (task && typeof task.then === "function") tasks.push(task);
+            });
+            return Promise.all(tasks).catch((error) => console.warn("标签序列刷新失败", error));
           },
 
           replaceActiveImage: function (input) {
@@ -9471,7 +11505,11 @@
                 };
               }
               if (!act.isBarcode && !App.batch.state.activeInstanceId) act.set("editable", false);
-              newValue = App.tools._formatSerialNumber(act.serialConfig, App.dataSource._currentVirtual().rowIndex);
+              newValue = App.tools._formatSerialNumber(
+                act.serialConfig,
+                App.dataSource._currentVirtual().rowIndex,
+                App.tools._getLabelSerialRenderContext(),
+              );
             } else if (type === "date") {
               act.isDynamicDate = true;
               if (!act.dateConfig) {
@@ -10001,6 +12039,8 @@
                   this._updateVDPUI(ui, act);
                 } else if (currentType === "serial") {
                   ui("serialProps").show(true);
+                  const labelRuleHint = document.getElementById("serialLabelRuleHint");
+                  if (labelRuleHint) labelRuleHint.classList.toggle("hidden", App.state.paperType !== "label");
                   const cfg = act.serialConfig || {};
                   ui("serialStartValue").val(cfg.startValue);
                   ui("serialStep").val(cfg.step);
@@ -10291,6 +12331,11 @@
             const act = App.canvas.getActiveObject();
             if (!act || (!act.isSerialNumber && !act.isBarcode)) return;
             if (!act.serialConfig) return;
+            if ((key === "step" || key === "repeat") && (!Number.isFinite(value) || value < 1)) {
+              value = 1;
+              const input = document.getElementById(key === "step" ? "serialStep" : "serialRepeat");
+              if (input) input.value = value;
+            }
             act.serialConfig[key] = value;
 
             if (key === "showTotal") {
@@ -10309,16 +12354,26 @@
             }
 
             this.updateSerialPreview(act.serialConfig);
+            const serialContext = App.tools._getLabelSerialRenderContext();
+            if (App.state.paperType === "label" && App.state.label.mode === "preview") {
+              // 预览态修改的是整条序列规则：写回模板并刷新全部可见标签，不能把当前标签文字固化成覆盖。
+              const templateId = act.templateObjectId || act.id;
+              const applied = App.batch.updateLabelSerialRule(templateId, act.serialConfig);
+              if (applied) App.tools._refreshLabelSerialObjects(applied.templateId, applied.config, serialContext);
+              App.state.hasUnsavedChanges = true;
+              App.draft.schedule();
+              return;
+            }
             const currentIndex = App.dataSource._currentVirtual().rowIndex;
             if (key === "generateCount") {
               App.dataSource.updateNavUI();
               if (act.serialConfig.showTotal) {
-                let newText = App.tools._formatSerialNumber(act.serialConfig, currentIndex);
+                let newText = App.tools._formatSerialNumber(act.serialConfig, currentIndex, serialContext);
                 act.rawContent = newText;
                 App.content.render(act);
               }
             } else {
-              let newText = App.tools._formatSerialNumber(act.serialConfig, currentIndex);
+              let newText = App.tools._formatSerialNumber(act.serialConfig, currentIndex, serialContext);
               act.rawContent = newText;
               App.content.render(act);
             }
@@ -10327,7 +12382,19 @@
           },
 
           updateSerialPreview: function (config) {
+            const context = App.tools._getLabelSerialRenderContext();
             const preview = [];
+            if (context) {
+              const indices = context.items.length ? context.items.slice(0, 6).map((item) => item.rowIndex) : [0];
+              indices.forEach((index) => {
+                preview.push(App.tools._formatSerialNumber(config, index, context));
+              });
+              const suffix = context.totalCount > indices.length ? ", ..." : "";
+              const previewText = preview.join(", ") + suffix;
+              const el = document.getElementById("serialPreviewText");
+              if (el) el.innerText = "预览: " + previewText;
+              return;
+            }
             const previewCount = 6;
             for (let i = 0; i < previewCount; i++) {
               let text = App.tools._formatSerialNumber(config, i);
@@ -10342,7 +12409,9 @@
           updateSerialTotalPreviewDemo: function (config) {
             const el = document.getElementById("serialTotalPreviewDemo");
             if (!el) return;
-            let sample = App.tools._formatSerialNumber(config, 0);
+            const context = App.tools._getLabelSerialRenderContext();
+            const sampleIndex = context?.items?.length ? context.items[0].rowIndex : 0;
+            let sample = App.tools._formatSerialNumber(config, sampleIndex, context);
             el.innerText = sample;
           },
           _getUIProxy: function () {
@@ -13044,6 +15113,7 @@
               // 已按“打印记录”选择过滤；未选择时与原展开顺序一致
               const labelItems = App.dataSource.getLabelItems();
               const totalLabelCount = labelItems.length;
+              const serialContext = App.tools._getLabelSerialRenderContext(labelItems);
 
               const itemsPerPage = Math.max(1, cfg.labelCols * cfg.labelRows);
               const totalPages = Math.max(1, Math.ceil(totalLabelCount / itemsPerPage));
@@ -13060,7 +15130,7 @@
                   const currentX = startX + c * (labelW + gapH);
                   const currentY = startY + r * (labelH + gapV);
                   const item = labelItems[globalIndex] || { rowIndex: globalIndex, copyIndex: 0, copies: 1 };
-                  await this._cloneDesignTo(designJSON, currentX, currentY, item.rowIndex, currentPage, totalPages, {
+                  await this._cloneDesignTo(designJSON, currentX, currentY, item.rowIndex, currentPage, totalPages, serialContext, {
                     copyIndex: item.copyIndex,
                     copies: item.copies,
                   });
@@ -13108,11 +15178,11 @@
             }
           },
 
-          _cloneDesignTo: function (json, x, y, dataIndex, currentPage, totalPages, copyInfo) {
+          _cloneDesignTo: function (json, x, y, dataIndex, currentPage, totalPages, serialContext, copyInfo) {
             const copy = copyInfo || { copyIndex: 0, copies: 1 };
             return new Promise(async (resolve) => {
 	              const instance = App.batch.instanceForLabel(dataIndex, copy.copyIndex, currentPage, totalPages);
-	              const sourceJson = instance ? App.batch.resolveInstance(instance) : json;
+	              const sourceJson = instance ? App.batch.resolveInstance(instance, serialContext) : json;
               if (json.backgroundImage) {
                 await new Promise((r) => {
                   fabric.Image.fromObject(json.backgroundImage, (img) => {
@@ -13161,7 +15231,7 @@
                   }
 
 	                  if (!instance && o.isSerialNumber && o.serialConfig) {
-                    const serialText = App.tools._formatSerialNumber(o.serialConfig, dataIndex);
+                    const serialText = App.tools._formatSerialNumber(o.serialConfig, dataIndex, serialContext);
                     o.rawContent = serialText;
                     if (!o.isBarcode) {
                       o.set("text", prefix + serialText + suffix);
