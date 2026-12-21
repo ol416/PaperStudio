@@ -688,3 +688,15 @@
         color: #dc2626;
         background: #fef2f2;
       }
+
+      /* 隐藏页码输入框的原生步进按钮，避免占用宽度导致页码与总数错位 */
+      #vdpIndexInput {
+        -moz-appearance: textfield;
+        appearance: textfield;
+      }
+
+      #vdpIndexInput::-webkit-inner-spin-button,
+      #vdpIndexInput::-webkit-outer-spin-button {
+        -webkit-appearance: none;
+        margin: 0;
+      }

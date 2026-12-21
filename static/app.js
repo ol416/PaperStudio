@@ -1160,6 +1160,21 @@
 	            this.updateUI();
 	          },
 
+	          clearKey: function (key) {
+	            const k = key || "__template__";
+	            delete this.stacks[k];
+	            delete this.stackSizesByKey[k];
+	            delete this.totalsByKey[k];
+	            delete this.indicesByKey[k];
+	            if (this.activeKey === k) {
+	              this.stack = [];
+	              this.stackSizes = [];
+	              this.totalBytes = 0;
+	              this.index = -1;
+	            }
+	            this.updateUI();
+	          },
+
 	          // 模板级更新会影响所有页面，旧的逐实例快照不能安全地单独回滚
 	          resetAll: function () {
 	            this.stacks = Object.create(null);
@@ -1545,6 +1560,29 @@
               field: App.state.dataSource.identityField || "",
             };
             return templateData;
+          },
+
+          // 首次单页设计在序列数量等设置把文档变为多页前，先固定模板与当前页基线，
+          // 这样随后发生的设置变更会被记录为第 1 页的修改，而不是被并进初始模板
+          ensureActivePageBaseline: function () {
+            if (this.state.activeInstanceId) return true;
+            if (App.state.paperType === "label" && App.state.label.mode === "preview") return false;
+            const liveObjects = (App.canvas.getObjects() || []).filter((obj) => obj && !obj.isGrid);
+            liveObjects.forEach((obj) => {
+              if (!obj.id) obj.id = this._newId();
+            });
+            if (!this.state.templateData) this.ensureTemplate();
+            if (!this.state.templateData) return false;
+            const pageIndex = Math.max(0, Number(App.state.currentDataIndex) || 0);
+            this.reconcileInstances(Math.max(1, pageIndex + 1));
+            const instance = this.instanceForPage(pageIndex);
+            if (!instance) return false;
+            this.state.activeInstanceId = instance.id;
+            this.state.activePageIndex = pageIndex;
+            instance._baseline = this._canvasJson();
+            if (App.history?.switchTo) App.history.switchTo(instance.id, JSON.stringify(instance._baseline));
+            this.updateUI();
+            return true;
           },
 
           invalidate: function (force = true) {
@@ -2312,6 +2350,52 @@
             return result.sort((a, b) => a.pageIndex - b.pageIndex);
           },
 
+          _formatModifiedPageNumbers: function (modifiedPages, maxVisible = 4) {
+            const numbers = modifiedPages.map((item) => item.pageNumber);
+            if (numbers.length <= maxVisible) return `第 ${numbers.join("、")} 页`;
+            return `第 ${numbers.slice(0, maxVisible).join("、")} 页等 ${numbers.length} 页`;
+          },
+
+          // 序列文本的数量是分页依据：优先采用当前页尚未落盘的设置，
+          // 其次是已记录在实例上的设置；都没有时才回到模板默认值
+          getEffectiveSerialCount: function () {
+            const template = this.state.templateData;
+            if (!template || !Array.isArray(template.objects)) return 0;
+            const instances = this.state.instances || [];
+            const active = instances.find((item) => item.id === this.state.activeInstanceId) || null;
+            const liveById = new Map();
+            if (active && App.canvas?.getObjects) {
+              App.canvas.getObjects().forEach((obj) => {
+                if (obj?.isSerialNumber && obj.serialConfig) liveById.set(obj.id, obj.serialConfig.generateCount);
+              });
+            }
+            let overall = 0;
+            template.objects.forEach((obj) => {
+              if (!obj?.isSerialNumber) return;
+              const baseCount = Number(obj.serialConfig?.generateCount) || 1;
+              const candidates = [];
+              let activeCandidate = null;
+              instances.forEach((instance) => {
+                const patch = instance.overrides?.props?.[obj.id]?.serialConfig;
+                if (!patch || patch.generateCount === undefined) return;
+                let count = Number(patch.generateCount);
+                if (active && instance.id === active.id && liveById.has(obj.id)) {
+                  count = Number(liveById.get(obj.id));
+                }
+                if (!Number.isFinite(count) || count < 1) return;
+                if (active && instance.id === active.id) activeCandidate = count;
+                else candidates.push(count);
+              });
+              if (activeCandidate === null && active && liveById.has(obj.id)) {
+                const liveCount = Number(liveById.get(obj.id));
+                if (Number.isFinite(liveCount) && liveCount >= 1 && liveCount !== baseCount) activeCandidate = liveCount;
+              }
+              const effective = activeCandidate !== null ? activeCandidate : candidates.length ? Math.max(...candidates) : baseCount;
+              overall = Math.max(overall, effective);
+            });
+            return overall;
+          },
+
           _isPageContentLockedObject: function (obj) {
             return !!(
               obj &&
@@ -2909,6 +2993,67 @@
             Utils.toast("已清除当前页面个性化设置");
           },
 
+          // 将指定页面恢复为模板默认；用于清理其他已修改页，或从总览中逐页恢复
+          clearPageOverrides: async function (instanceId) {
+            if (App.state.paperType === "label" && App.state.label.mode === "preview") return;
+            const instance = this.state.instances.find((item) => item.id === instanceId);
+            if (!instance || !this._hasOverrides(instance)) return;
+            const pageNumber = (Number.isInteger(instance.source?.itemIndex) ? instance.source.itemIndex : instance.pageIndex || 0) + 1;
+            const wasActive = instance.id === this.state.activeInstanceId;
+            instance.overrides = this._emptyOverrides();
+            instance._baseline = null;
+            App.history.clearKey?.(instance.id);
+            if (wasActive) {
+              this._forceReload = true;
+              await App.dataSource.renderPage(this.state.activePageIndex || 0);
+            }
+            App.state.hasUnsavedChanges = true;
+            App.draft.schedule();
+            this.updateUI();
+            Utils.toast(`第 ${pageNumber} 页已恢复为模板默认`, "success");
+          },
+
+          resetOtherPageOverrides: async function () {
+            if (App.state.paperType === "label" && App.state.label.mode === "preview") return;
+            const activeId = this.state.activeInstanceId;
+            const targets = this.state.instances.filter((item) => item.id !== activeId && this._hasOverrides(item));
+            if (!targets.length) return Utils.toast("没有其他已修改的页面", "info");
+            const pages = targets
+              .map((instance) => (Number.isInteger(instance.source?.itemIndex) ? instance.source.itemIndex : instance.pageIndex || 0) + 1)
+              .sort((a, b) => a - b)
+              .map((pageNumber) => `第 ${pageNumber} 页`)
+              .join("、");
+            if (!window.confirm(`确定将其他已修改页面恢复为当前模板的默认内容吗？\n${pages}`)) return;
+            targets.forEach((instance) => {
+              instance.overrides = this._emptyOverrides();
+              instance._baseline = null;
+              App.history.clearKey?.(instance.id);
+            });
+            App.state.hasUnsavedChanges = true;
+            App.draft.schedule();
+            this.updateUI();
+            Utils.toast(`已将其余 ${targets.length} 个页面恢复为模板默认`, "success");
+          },
+
+          // 模板更新后可一键把全部页面（含仍保留个性化的页面）恢复为模板默认
+          resetAllOverrides: async function () {
+            if (App.state.paperType === "label" && App.state.label.mode === "preview") return;
+            const targets = this.state.instances.filter((item) => this._hasOverrides(item));
+            if (!targets.length) return Utils.toast("当前没有需要恢复的页面修改", "info");
+            if (!window.confirm("确定将所有页面恢复为当前模板的默认内容吗？\n所有页面尚未同步的单独修改都会被清除。")) return;
+            this.state.instances.forEach((instance) => {
+              instance.overrides = this._emptyOverrides();
+              instance._baseline = null;
+            });
+            if (App.history.resetAll) App.history.resetAll();
+            this._forceReload = true;
+            await App.dataSource.renderPage(this.state.activePageIndex || 0);
+            App.state.hasUnsavedChanges = true;
+            App.draft.schedule();
+            this.updateUI();
+            Utils.toast("已将所有页面恢复为模板默认", "success");
+          },
+
           clearSelectedContentOverride: async function () {
             const obj = App.canvas.getActiveObject();
             if (!obj) return;
@@ -3022,16 +3167,23 @@
               return;
             }
             const activeId = this.state.activeInstanceId;
+            const title = document.getElementById("vdpOverrideTitle");
+            if (title) title.textContent = `已修改页面（${modifiedPages.length}）`;
             listEl.innerHTML = modifiedPages
               .map((item) => {
                 const isActive = item.instanceId === activeId;
-                return `<button type="button" onclick="App.batch.jumpToModifiedPage(${item.pageIndex})" class="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl border ${isActive ? "border-amber-200 bg-amber-50/70" : "border-transparent hover:bg-slate-50"} text-left transition">
-                  <span class="flex flex-col min-w-0">
-                    <span class="text-xs font-bold ${isActive ? "text-amber-800" : "text-slate-700"}">第 ${item.pageNumber} 页${isActive ? '<span class="ml-1 text-[9px] font-bold text-amber-600">当前</span>' : ""}</span>
-                    <span class="text-[10px] text-slate-400 truncate">${item.tags.join(" · ")}</span>
-                  </span>
-                  <i class="ph ph-caret-right text-xs text-slate-300"></i>
-                </button>`;
+                return `<div class="flex items-center gap-1 rounded-xl border ${isActive ? "border-amber-300 bg-amber-50" : "border-amber-100 bg-amber-50/40 hover:bg-amber-50"} transition">
+                  <button type="button" onclick="App.batch.jumpToModifiedPage(${item.pageIndex})" class="flex-1 min-w-0 flex items-center justify-between gap-2 px-2.5 py-2 text-left rounded-xl">
+                    <span class="flex flex-col min-w-0">
+                      <span class="text-xs font-bold ${isActive ? "text-amber-900" : "text-amber-700"}">第 ${item.pageNumber} 页${isActive ? '<span class="ml-1 text-[9px] font-bold text-amber-600">当前</span>' : ""}</span>
+                      <span class="text-[10px] text-slate-500 truncate">${item.tags.join(" · ")}</span>
+                    </span>
+                    <i class="ph ph-caret-right text-xs text-amber-300"></i>
+                  </button>
+                  <button type="button" onclick="App.batch.clearPageOverrides('${item.instanceId}')" class="mr-1 p-1.5 shrink-0 rounded-lg text-amber-500 hover:text-red-600 hover:bg-red-50 transition" title="将第 ${item.pageNumber} 页恢复为模板默认">
+                    <i class="ph ph-arrow-counter-clockwise text-xs"></i>
+                  </button>
+                </div>`;
               })
               .join("");
             const activeIndex = modifiedPages.findIndex((item) => item.instanceId === activeId);
@@ -3041,6 +3193,10 @@
               const button = document.getElementById(id);
               if (button) button.disabled = modifiedPages.length < 2;
             });
+            const resetOthersBtn = document.getElementById("vdpResetOthersBtn");
+            if (resetOthersBtn) resetOthersBtn.disabled = !modifiedPages.some((item) => item.instanceId !== activeId);
+            const resetAllBtn = document.getElementById("vdpResetAllBtn");
+            if (resetAllBtn) resetAllBtn.disabled = false;
           },
 
           jumpToModifiedPage: async function (pageIndex, keepOpen = false) {
@@ -3082,18 +3238,23 @@
                 badge.title = "当前标签有单独设置";
                 badge.setAttribute("aria-expanded", "false");
               } else {
+                const activeId = this.state.activeInstanceId;
+                const activeModified = modifiedPages.some((item) => item.instanceId === activeId);
+                const others = modifiedPages.filter((item) => item.instanceId !== activeId);
                 const show = modifiedPages.length > 0;
                 badge.classList.toggle("hidden", !show);
                 badge.classList.toggle("flex", show);
                 badge.disabled = !show;
                 if (badgeText) {
-                  if (customized) {
-                    badgeText.textContent = modifiedPages.length > 1 ? `本页已修改 · 共 ${modifiedPages.length} 页` : "本页已修改";
+                  if (activeModified) {
+                    badgeText.textContent = others.length ? `本页已修改 · 另有${this._formatModifiedPageNumbers(others, 2)}` : "本页已修改";
                   } else {
-                    badgeText.textContent = `已修改 ${modifiedPages.length} 页`;
+                    badgeText.textContent = `其他页已修改：${this._formatModifiedPageNumbers(modifiedPages, 3)}`;
                   }
                 }
-                badge.title = customized ? "本页有单独设置，点击查看所有已修改页面" : "点击查看已修改页面并快速定位";
+                badge.title = activeModified
+                  ? `本页有单独设置${others.length ? `，其他已修改页面：${others.map((item) => `第 ${item.pageNumber} 页`).join("、")}` : ""}；点击查看并定位`
+                  : `其他页面有单独设置：${modifiedPages.map((item) => `第 ${item.pageNumber} 页`).join("、")}；点击查看并定位`;
                 if (!show) badge.setAttribute("aria-expanded", "false");
               }
             }
@@ -6615,10 +6776,11 @@
 	            if (App.batch.state.templateData && !(App.state.paperType === "label" && App.state.label.mode === "design")) {
 	              if (s.isActive && s.data.length > 0) return s.data.length;
 	              const templateSerialCount = (App.batch.state.templateData.objects || []).reduce(
-	                (max, obj) => Math.max(max, obj.isSerialNumber ? obj.serialConfig?.generateCount || 1 : 1),
+	                (max, obj) => Math.max(max, obj.isSerialNumber ? Number(obj.serialConfig?.generateCount) || 1 : 1),
 	                1,
 	              );
-	              if (templateSerialCount > 1) return templateSerialCount;
+	              const effectiveSerialCount = App.batch.getEffectiveSerialCount?.() || templateSerialCount;
+	              if (effectiveSerialCount > 1) return effectiveSerialCount;
 	            }
 
             if (s.isActive && canvasState.hasBinding && s.workbook) {
@@ -12336,6 +12498,9 @@
               const input = document.getElementById(key === "step" ? "serialStep" : "serialRepeat");
               if (input) input.value = value;
             }
+            const isLabelPreview = App.state.paperType === "label" && App.state.label.mode === "preview";
+            // 单页设计首次通过序列数量扩展为多页时，先记录修改前的模板与当前页基线
+            if (!isLabelPreview) App.batch.ensureActivePageBaseline?.();
             act.serialConfig[key] = value;
 
             if (key === "showTotal") {
@@ -12355,7 +12520,7 @@
 
             this.updateSerialPreview(act.serialConfig);
             const serialContext = App.tools._getLabelSerialRenderContext();
-            if (App.state.paperType === "label" && App.state.label.mode === "preview") {
+            if (isLabelPreview) {
               // 预览态修改的是整条序列规则：写回模板并刷新全部可见标签，不能把当前标签文字固化成覆盖。
               const templateId = act.templateObjectId || act.id;
               const applied = App.batch.updateLabelSerialRule(templateId, act.serialConfig);
@@ -12366,7 +12531,6 @@
             }
             const currentIndex = App.dataSource._currentVirtual().rowIndex;
             if (key === "generateCount") {
-              App.dataSource.updateNavUI();
               if (act.serialConfig.showTotal) {
                 let newText = App.tools._formatSerialNumber(act.serialConfig, currentIndex, serialContext);
                 act.rawContent = newText;
@@ -12378,7 +12542,9 @@
               App.content.render(act);
             }
 
+            // 先采集覆盖并记录历史，再刷新分页/总览，确保当前页立即显示已修改并使用新的总页数
             App.history.saveState();
+            if (key === "generateCount") App.dataSource.updateNavUI();
           },
 
           updateSerialPreview: function (config) {
