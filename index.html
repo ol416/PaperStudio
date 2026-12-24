@@ -1439,12 +1439,12 @@
           <div
             id="vdpOverridePanel"
             role="region"
-            aria-label="已单独设置的页面"
+            aria-label="单页例外"
             class="hidden absolute bottom-full right-0 mb-12 w-72 max-w-[85vw] bg-white border border-slate-200 rounded-2xl shadow-2xl p-3 text-left">
             <div class="flex items-start justify-between gap-2 mb-2">
               <div class="min-w-0">
-                <div id="vdpOverrideTitle" class="text-xs font-bold text-slate-700">已单独设置的页面</div>
-                <div class="text-[10px] text-slate-400 mt-0.5 leading-relaxed">点击黄色页码可定位；页面右侧的 ↺ 可恢复为模板默认</div>
+                <div id="vdpOverrideTitle" class="text-xs font-bold text-slate-700">单页例外</div>
+                <div class="text-[10px] text-slate-400 mt-0.5 leading-relaxed">普通编辑会更新全部页面；这里只列出明确创建的“仅本页例外”。点击页码可定位，右侧的 ↺ 可清除例外</div>
               </div>
               <button
                 type="button"
@@ -1478,14 +1478,14 @@
                 type="button"
                 onclick="App.batch.resetOtherPageOverrides()"
                 class="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-[10px] font-bold text-slate-600 bg-slate-50 hover:bg-slate-100 transition disabled:opacity-35 disabled:cursor-not-allowed">
-                <i class="ph ph-arrow-counter-clockwise"></i>其他页恢复默认
+                <i class="ph ph-arrow-counter-clockwise"></i>清除其他页例外
               </button>
               <button
                 id="vdpResetAllBtn"
                 type="button"
                 onclick="App.batch.resetAllOverrides()"
                 class="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-[10px] font-bold text-red-500 bg-red-50 hover:bg-red-100 transition">
-                <i class="ph ph-trash"></i>全部恢复默认
+                <i class="ph ph-trash"></i>清除全部例外
               </button>
             </div>
           </div>
@@ -1524,16 +1524,27 @@
             onclick="App.batch.clearCurrentOverrides()"
             class="p-1.5 rounded-full hover:bg-slate-100 text-slate-500 hover:text-red-600 transition disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-slate-500"
             disabled
-            title="清除当前页面的修改设置">
+            title="清除当前页的单页例外，恢复模板默认">
             <i class="ph ph-arrow-counter-clockwise"></i>
+          </button>
+          <button
+            id="vdpExceptionModeBtn"
+            type="button"
+            onclick="App.batch.toggleExceptionMode()"
+            aria-pressed="false"
+            class="inline-flex items-center gap-1 text-[10px] font-bold text-slate-600 bg-slate-100 hover:bg-slate-200 px-2.5 py-1.5 rounded-full whitespace-nowrap transition disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-slate-100"
+            disabled
+            title="开启后，当前页的后续修改只作为本页例外，不更新模板；序列规则与字段绑定仍更新模板">
+            <i class="ph ph-pencil-simple"></i>
+            <span id="vdpExceptionModeText">仅本页例外</span>
           </button>
           <button
             id="vdpApplyTemplateBtn"
             onclick="App.batch.applyToTemplate()"
             class="text-[10px] font-bold text-slate-600 bg-slate-100 hover:bg-slate-200 px-2.5 py-1.5 rounded-full whitespace-nowrap transition disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-slate-100"
             disabled
-            title="把当前页的修改同步到所有未单独设置的页面">
-            同步全部页
+            title="用当前模板刷新全部页面，并清除所有单页例外">
+            清除全部例外
           </button>
 
           <div class="h-6 w-px bg-slate-200 mx-1"></div>
@@ -2131,16 +2142,17 @@
                     <span class="text-[10px] text-slate-400">例如 1/10</span>
                   </div>
 
-                  <div id="serialTotalModeWrapper" class="hidden flex items-center gap-2 pt-1 border-t border-slate-200">
-                    <label for="serialTotalMode" class="text-[11px] text-slate-500 whitespace-nowrap">总数含义</label>
+                  <div id="serialTotalModeWrapper" class="hidden flex items-center gap-2 min-w-0 pt-1 border-t border-slate-200">
+                    <label for="serialTotalMode" class="shrink-0 text-[11px] text-slate-500 whitespace-nowrap">总数含义</label>
                     <select
                       id="serialTotalMode"
-                      class="flex-1 compact-input border rounded bg-white"
+                      class="flex-1 min-w-0 w-0 max-w-full compact-input border rounded bg-white"
                       onchange="App.ui.updateSerialConfig('totalMode', this.value)">
-                      <option value="count">生成页数（如 104/4 共 4 页）</option>
-                      <option value="endValue">序列末尾值（如 104/107）</option>
+                      <option value="count">生成页数</option>
+                      <option value="endValue">序列末尾值</option>
                     </select>
                   </div>
+                  <div id="serialTotalModeHint" class="hidden text-[10px] leading-relaxed text-slate-400 whitespace-normal break-words">生成页数：104/4 表示共生成 4 页</div>
 
                   <div id="serialTotalSeparatorWrapper" class="hidden flex items-center gap-2 pt-1 border-t border-slate-200">
                     <label for="serialTotalSeparator" class="text-[11px] text-slate-500 whitespace-nowrap">分隔符</label>
@@ -2559,6 +2571,33 @@
         </div>
       </div>
     </dialog>
+    <div id="legacyOverrideModal" class="hidden fixed inset-0 z-[70] bg-slate-900/40 backdrop-blur-sm items-center justify-center p-4">
+      <div role="dialog" aria-modal="true" aria-labelledby="legacyOverrideTitle" class="w-full max-w-lg rounded-2xl bg-white shadow-2xl border border-slate-200 overflow-hidden">
+        <div class="px-5 py-4 border-b border-slate-100 flex items-start gap-3">
+          <div class="w-9 h-9 rounded-full bg-amber-100 text-amber-600 flex items-center justify-center shrink-0">
+            <i class="ph ph-warning text-lg"></i>
+          </div>
+          <div class="min-w-0">
+            <h3 id="legacyOverrideTitle" class="text-sm font-bold text-slate-800">旧版本留下了页面覆盖</h3>
+            <p id="legacyOverrideSummary" class="mt-1 text-xs leading-relaxed text-slate-500"></p>
+          </div>
+        </div>
+        <div class="px-5 py-4 text-xs text-slate-600 leading-relaxed space-y-2">
+          <p>旧逻辑会把普通编辑也记成单页覆盖，无法从数据判断哪些是您真正想保留的单页设置。请选择一次处理方式，之后普通编辑将直接更新模板并应用到全部页面。</p>
+          <div class="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800 leading-relaxed">
+            选择“以当前页为准设为全局模板”时，只会把当前页的有效设计修改合并进模板，然后清空所有旧覆盖；不会把当前行的字段值、序号等运行结果写进模板。
+          </div>
+        </div>
+        <div class="px-5 py-4 bg-slate-50 border-t border-slate-100 flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
+          <button type="button" onclick="App.batch.chooseLegacyMigration('reset')" class="px-4 py-2 rounded-lg border border-slate-200 bg-white text-xs font-bold text-slate-600 hover:bg-slate-100 transition">
+            全部恢复到模板默认
+          </button>
+          <button id="legacyPromoteBtn" type="button" onclick="App.batch.chooseLegacyMigration('promote')" class="px-4 py-2 rounded-lg bg-amber-500 text-white text-xs font-bold hover:bg-amber-600 transition">
+            以当前页为准设为全局模板
+          </button>
+        </div>
+      </div>
+    </div>
     <div id="loadingOverlay" class="hidden fixed inset-0 z-[60] bg-white/80 backdrop-blur-sm flex flex-col items-center justify-center">
       <div class="animate-spin rounded-full h-12 w-12 border-4 border-red-600 border-t-transparent"></div>
       <p class="mt-4 text-slate-600 font-medium animate-pulse">正在加载模板...</p>
