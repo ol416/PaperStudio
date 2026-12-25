@@ -116,6 +116,16 @@
         height: 28px;
       }
 
+      /* “总数含义”等窄栏下拉框：短标签配合弹性收缩，避免原生 select 按最长选项撑开容器 */
+      #serialTotalMode {
+        min-width: 0;
+        width: 100%;
+        max-width: 100%;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
       .compact-label {
         color: #6b7280;
         margin-bottom: 2px;
