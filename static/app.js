@@ -1942,7 +1942,7 @@
             let raw = this._rawText(obj);
             const binding = obj.dataBinding;
             const rowIndex = instance.source?.rowIndex || 0;
-            if (contentOverride && contentOverride.rawContent !== undefined) {
+            if (!obj.isSerialNumber && contentOverride && contentOverride.rawContent !== undefined) {
               raw = String(contentOverride.rawContent);
             } else if (obj.isDynamicPageNum && obj.pageConfig) {
               raw = App.dataSource._formatPageNum(obj.pageConfig, {
@@ -3148,6 +3148,28 @@
             const defaultInstance = { ...instance, overrides: this._emptyOverrides() };
             const defaultCanvas = this.resolveInstance(defaultInstance);
             const overrides = this._captureDiff(current, defaultCanvas, instance, previous);
+            // 普通文字的本页内容需要独立保存。即使模板后来恰好改成相同文字，
+            // 重新采集其他属性时也不能丢掉这份内容，否则下次模板改字会覆盖本页。
+            const currentById = new Map((current.objects || []).map((obj) => [obj.id, obj]));
+            const previousContent = instance.overrides?.content || {};
+            currentById.forEach((obj, id) => {
+              if (obj.isSerialNumber) {
+                if (overrides.content[id]) {
+                  delete overrides.content[id].rawContent;
+                  if (!Object.keys(overrides.content[id]).length) delete overrides.content[id];
+                }
+                return;
+              }
+              if (!["i-text", "textbox", "text"].includes(obj.type)) return;
+              const edit = liveDiff.content?.[id];
+              const saved = previousContent[id];
+              const raw = edit && Object.prototype.hasOwnProperty.call(edit, "rawContent")
+                ? edit.rawContent
+                : saved?.rawContent;
+              if (raw === undefined) return;
+              overrides.content[id] ||= {};
+              overrides.content[id].rawContent = raw;
+            });
             Object.keys(overrides.props || {}).forEach((id) => {
               const patch = overrides.props[id];
               if (!patch) return;
