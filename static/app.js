@@ -422,6 +422,7 @@
             imgDirCache: {},
           },
           batch: {
+            formatVersion: 2,
             templateId: "",
             templateRevision: 0,
             templateData: null,
@@ -429,6 +430,7 @@
             activeInstanceId: "",
             activePageIndex: 0,
             instances: [],
+            pendingLegacy: null,
           },
           label: {
             mode: "design",
@@ -1099,11 +1101,11 @@
           stackSizes: [],
           totalBytes: 0,
           index: -1,
-	          stacks: Object.create(null),
-	          stackSizesByKey: Object.create(null),
-	          totalsByKey: Object.create(null),
-	          indicesByKey: Object.create(null),
-	          activeKey: "__template__",
+          stacks: Object.create(null),
+          stackSizesByKey: Object.create(null),
+          totalsByKey: Object.create(null),
+          indicesByKey: Object.create(null),
+          activeKey: "__template__",
           locked: false,
           maxSteps: 20,
           maxBytes: 32 * 1024 * 1024,
@@ -1115,93 +1117,98 @@
             };
             App.canvas.on({
               "object:modified": saveHandler,
-	              "object:added": (e) => {
-	                App.batch.assignAddedLabelObject(e?.target);
-	                saveHandler(e);
-	              },
-	              "object:removed": (e) => {
-	                if (App.state.paperType === "label" && App.state.label.mode === "preview") {
-	                  App.batch.markLabelRemoval(e?.target);
-	                }
-	                saveHandler(e);
-	              },
+              "object:added": (e) => {
+                App.batch.assignAddedLabelObject(e?.target);
+                saveHandler(e);
+              },
+              "object:removed": (e) => {
+                if (App.state.paperType === "label" && App.state.label.mode === "preview") {
+                  App.batch.markLabelRemoval(e?.target);
+                }
+                saveHandler(e);
+              },
             });
           },
 
-	          _key: function () {
-	            return App.state.batch.activeInstanceId || "__template__";
-	          },
+          // 普通设计只有一个模板级历史栈；标签预览仍使用 App.batch._labelHistory 的逐标签栈
+          _key: function () {
+            return "__template__";
+          },
 
-	          _ensure: function (key) {
-	            if (!this.stacks[key]) {
-	              this.stacks[key] = [];
-	              this.stackSizesByKey[key] = [];
-	              this.totalsByKey[key] = 0;
-	              this.indicesByKey[key] = -1;
-	            }
-	            this.activeKey = key;
-	            this.stack = this.stacks[key];
-	            this.stackSizes = this.stackSizesByKey[key];
-	            this.totalBytes = this.totalsByKey[key] || 0;
-	            this.index = this.indicesByKey[key];
-	          },
+          _ensure: function (key) {
+            if (!this.stacks[key]) {
+              this.stacks[key] = [];
+              this.stackSizesByKey[key] = [];
+              this.totalsByKey[key] = 0;
+              this.indicesByKey[key] = -1;
+            }
+            this.activeKey = key;
+            this.stack = this.stacks[key];
+            this.stackSizes = this.stackSizesByKey[key];
+            this.totalBytes = this.totalsByKey[key] || 0;
+            this.index = this.indicesByKey[key];
+          },
 
-	          switchTo: function (key, initialJson) {
-	            this._ensure(key || "__template__");
-	            if (initialJson && this.stack.length === 0) {
-	              this.stack.push(initialJson);
-	              const size = new TextEncoder().encode(initialJson).byteLength;
-	              this.stackSizes.push(size);
-	              this.totalBytes = size;
-	              this.index = 0;
-	              this.indicesByKey[this.activeKey] = 0;
-	              this.totalsByKey[this.activeKey] = size;
-	            }
-	            this.updateUI();
-	          },
+          switchTo: function (key, initialJson) {
+            if (App.batch?.state?.templateData) {
+              this._ensure("__template__");
+              this.updateUI();
+              return;
+            }
+            this._ensure(key || "__template__");
+            if (initialJson && this.stack.length === 0) {
+              this.stack.push(initialJson);
+              const size = new TextEncoder().encode(initialJson).byteLength;
+              this.stackSizes.push(size);
+              this.totalBytes = size;
+              this.index = 0;
+              this.indicesByKey[this.activeKey] = 0;
+              this.totalsByKey[this.activeKey] = size;
+            }
+            this.updateUI();
+          },
 
-	          clearKey: function (key) {
-	            const k = key || "__template__";
-	            delete this.stacks[k];
-	            delete this.stackSizesByKey[k];
-	            delete this.totalsByKey[k];
-	            delete this.indicesByKey[k];
-	            if (this.activeKey === k) {
-	              this.stack = [];
-	              this.stackSizes = [];
-	              this.totalBytes = 0;
-	              this.index = -1;
-	            }
-	            this.updateUI();
-	          },
+          clearKey: function (key) {
+            const k = key || "__template__";
+            delete this.stacks[k];
+            delete this.stackSizesByKey[k];
+            delete this.totalsByKey[k];
+            delete this.indicesByKey[k];
+            if (this.activeKey === k) {
+              this.stack = [];
+              this.stackSizes = [];
+              this.totalBytes = 0;
+              this.index = -1;
+            }
+            this.updateUI();
+          },
 
-	          // 模板级更新会影响所有页面，旧的逐实例快照不能安全地单独回滚
-	          resetAll: function () {
-	            this.stacks = Object.create(null);
-	            this.stackSizesByKey = Object.create(null);
-	            this.totalsByKey = Object.create(null);
-	            this.indicesByKey = Object.create(null);
-	            this.stack = [];
-	            this.stackSizes = [];
-	            this.totalBytes = 0;
-	            this.index = -1;
-	            this.activeKey = "__template__";
-	            this.updateUI();
-	          },
+          resetAll: function () {
+            this.stacks = Object.create(null);
+            this.stackSizesByKey = Object.create(null);
+            this.totalsByKey = Object.create(null);
+            this.indicesByKey = Object.create(null);
+            this.stack = [];
+            this.stackSizes = [];
+            this.totalBytes = 0;
+            this.index = -1;
+            this.activeKey = "__template__";
+            this.updateUI();
+          },
 
           updateUI: function () {
-	            if (App.state.paperType === "label" && App.state.label.mode === "preview") {
-	              const id = App.batch.state.activeInstanceId;
-	              const history = App.batch._labelHistory[id];
-	              const btnUndo = document.getElementById("btnUndo");
-	              const btnRedo = document.getElementById("btnRedo");
-	              if (btnUndo && btnRedo) {
-	                btnUndo.disabled = !history || history.index <= 0;
-	                btnRedo.disabled = !history || history.index >= history.stack.length - 1;
-	              }
-	              return;
-	            }
-	            this._ensure(this._key());
+            if (App.state.paperType === "label" && App.state.label.mode === "preview") {
+              const id = App.batch.state.activeInstanceId;
+              const history = App.batch._labelHistory[id];
+              const btnUndo = document.getElementById("btnUndo");
+              const btnRedo = document.getElementById("btnRedo");
+              if (btnUndo && btnRedo) {
+                btnUndo.disabled = !history || history.index <= 0;
+                btnRedo.disabled = !history || history.index >= history.stack.length - 1;
+              }
+              return;
+            }
+            this._ensure(this._key());
             const btnUndo = document.getElementById("btnUndo");
             const btnRedo = document.getElementById("btnRedo");
             if (btnUndo && btnRedo) {
@@ -1210,53 +1217,132 @@
             }
           },
 
-          saveState: function () {
-            if (this.locked) return;
-	            if (App.state.paperType === "label" && App.state.label.mode === "preview") {
-	              const active = App.canvas.getActiveObject();
-	              const instanceId = active?.batchInstanceId || App.batch.state.activeInstanceId;
-	              if (!instanceId) return;
-	              App.batch.state.activeInstanceId = instanceId;
-	              App.batch.captureLabelInstance(instanceId);
-	              App.batch.recordLabelHistory(instanceId);
-	              App.state.hasUnsavedChanges = true;
-	              App.draft.schedule();
-	              return;
-	            }
-	            App.batch.captureActive();
-	            this._ensure(this._key());
+          // 模板级撤销需要连同所有页面的显式例外一起恢复，避免只回退当前画布的局部状态
+          _buildTemplateSnapshot: function () {
+            const state = App.batch.state;
+            const overrides = {};
+            (state.instances || []).forEach((instance) => {
+              if (!App.batch._hasOverrides(instance)) return;
+              overrides[instance.id] = App.batch._sanitizeOverridesForStorage(instance.overrides);
+            });
+            return {
+              kind: "template-state",
+              templateId: state.templateId,
+              templateRevision: state.templateRevision || 1,
+              templateData: App.batch._sanitizeTemplateData(state.templateData),
+              overrides,
+            };
+          },
+
+          _pushSnapshot: function (snapshot) {
+            this._ensure(this._key());
+            const str = typeof snapshot === "string" ? snapshot : JSON.stringify(snapshot);
+            // 从普通单页设计首次进入批量模板模式时，旧画布快照与模板快照不是同一回滚单位；
+            // 丢弃旧的画布快照，避免撤销时把模板还原成尚未解析数据的原始画布。
+            if (snapshot && typeof snapshot === "object" && snapshot.kind === "template-state") {
+              const hasTemplateEntry = this.stack.some((entry) => {
+                try {
+                  return JSON.parse(entry)?.kind === "template-state";
+                } catch (error) {
+                  return false;
+                }
+              });
+              if (!hasTemplateEntry && this.stack.length) {
+                this.stack = [];
+                this.stackSizes = [];
+                this.totalBytes = 0;
+                this.index = -1;
+              }
+            }
             if (this.index < this.stack.length - 1) {
               this.stack = this.stack.slice(0, this.index + 1);
               this.stackSizes = this.stackSizes.slice(0, this.index + 1);
               this.totalBytes = this.stackSizes.reduce((total, size) => total + size, 0);
             }
-
-            const json = App.canvas.toJSON(CUSTOM_PROPS);
-            json.objects = json.objects.filter((o) => !o.isGrid);
-            const currentStr = JSON.stringify(json);
-            if (this.index >= 0 && this.stack[this.index] === currentStr) {
-              return;
-            }
-
-            const currentSize = new TextEncoder().encode(currentStr).byteLength;
-            this.stack.push(currentStr);
+            if (this.index >= 0 && this.stack[this.index] === str) return false;
+            const currentSize = new TextEncoder().encode(str).byteLength;
+            this.stack.push(str);
             this.stackSizes.push(currentSize);
             this.totalBytes += currentSize;
-            // Image-heavy documents can make a full JSON snapshot several megabytes.
-            // Keep the newest state even when it alone exceeds the budget, while trimming
-            // older snapshots by both count and total memory use.
             while (this.stack.length > 1 && (this.stack.length > this.maxSteps || this.totalBytes > this.maxBytes)) {
               this.totalBytes -= this.stackSizes.shift();
               this.stack.shift();
             }
             this.index = this.stack.length - 1;
-	            this.stacks[this.activeKey] = this.stack;
-	            this.stackSizesByKey[this.activeKey] = this.stackSizes;
-	            this.totalsByKey[this.activeKey] = this.totalBytes;
-	            this.indicesByKey[this.activeKey] = this.index;
+            this.stacks[this.activeKey] = this.stack;
+            this.stackSizesByKey[this.activeKey] = this.stackSizes;
+            this.totalsByKey[this.activeKey] = this.totalBytes;
+            this.indicesByKey[this.activeKey] = this.index;
             this.updateUI();
             App.state.hasUnsavedChanges = true;
             App.draft.schedule();
+            return true;
+          },
+
+          // 普通单页设计首次建立模板时，把当前模板登记为第一份可撤销的模板状态；
+          // 早先的纯画布快照不能回滚模板与实例，随模式切换一并丢弃。
+          seedTemplateBaseline: function () {
+            if (!App.batch?.state?.templateData) return;
+            this._ensure("__template__");
+            const hasTemplateEntry = this.stack.some((entry) => {
+              try {
+                return JSON.parse(entry)?.kind === "template-state";
+              } catch (error) {
+                return false;
+              }
+            });
+            if (hasTemplateEntry) return;
+            const str = JSON.stringify(this._buildTemplateSnapshot());
+            const size = new TextEncoder().encode(str).byteLength;
+            this.stack = [str];
+            this.stackSizes = [size];
+            this.totalBytes = size;
+            this.index = 0;
+            this.stacks[this.activeKey] = this.stack;
+            this.stackSizesByKey[this.activeKey] = this.stackSizes;
+            this.totalsByKey[this.activeKey] = this.totalBytes;
+            this.indicesByKey[this.activeKey] = this.index;
+            this.updateUI();
+          },
+
+          // 清除例外、迁移旧覆盖等不经过画布差异采集，但同样需要进入可撤销的模板级历史
+          saveTemplateState: function () {
+            if (this.locked) return;
+            if (!App.batch.state.templateData) return;
+            this._pushSnapshot(this._buildTemplateSnapshot());
+          },
+
+          saveState: function () {
+            if (this.locked) return;
+            if (App.state.paperType === "label" && App.state.label.mode === "preview") {
+              const active = App.canvas.getActiveObject();
+              const instanceId = active?.batchInstanceId || App.batch.state.activeInstanceId;
+              if (!instanceId) return;
+              App.batch.state.activeInstanceId = instanceId;
+              App.batch.captureLabelInstance(instanceId);
+              App.batch.recordLabelHistory(instanceId);
+              App.state.hasUnsavedChanges = true;
+              App.draft.schedule();
+              return;
+            }
+
+            if (App.batch.state.templateData) {
+              if (!App.batch.state.activeInstanceId) App.batch.ensureActivePageBaseline();
+              const result = App.batch.commitActiveEdit() || {};
+              this._pushSnapshot(this._buildTemplateSnapshot());
+              if (result.needsReload) App.batch.reloadActiveFromTemplate();
+              if (result.message) Utils.toast(result.message, result.toastType || "success");
+              setTimeout(() => {
+                if (App.dataSource) App.dataSource.updateNavUI();
+              }, 0);
+              return;
+            }
+
+            // 尚未建立模板的普通单页设计继续使用画布快照历史
+            App.batch.captureActive();
+            const json = App.canvas.toJSON(CUSTOM_PROPS);
+            json.objects = json.objects.filter((o) => !o.isGrid);
+            this._pushSnapshot(JSON.stringify(json));
             setTimeout(() => {
               if (App.dataSource) {
                 App.dataSource.updateNavUI();
@@ -1265,55 +1351,72 @@
           },
 
           reset: function () {
-	            this.stacks = Object.create(null);
-	            this.stackSizesByKey = Object.create(null);
-	            this.totalsByKey = Object.create(null);
-	            this.indicesByKey = Object.create(null);
-	            this.activeKey = this._key();
-	            this._ensure(this.activeKey);
+            this.stacks = Object.create(null);
+            this.stackSizesByKey = Object.create(null);
+            this.totalsByKey = Object.create(null);
+            this.indicesByKey = Object.create(null);
+            this.activeKey = "__template__";
+            this._ensure(this.activeKey);
             this.locked = false;
             this.saveState();
           },
 
           undo: function () {
-	            if (App.state.paperType === "label" && App.state.label.mode === "preview") {
-	              App.batch.undoLabel();
-	              return;
-	            }
+            if (App.state.paperType === "label" && App.state.label.mode === "preview") {
+              App.batch.undoLabel();
+              return;
+            }
             if (this.index <= 0) return;
-	            this.index--;
-	            this.indicesByKey[this.activeKey] = this.index;
-	            this.load(this.stack[this.index]);
+            this.index--;
+            this.indicesByKey[this.activeKey] = this.index;
+            this.load(this.stack[this.index]);
           },
 
           redo: function () {
-	            if (App.state.paperType === "label" && App.state.label.mode === "preview") {
-	              App.batch.redoLabel();
-	              return;
-	            }
+            if (App.state.paperType === "label" && App.state.label.mode === "preview") {
+              App.batch.redoLabel();
+              return;
+            }
             if (this.index >= this.stack.length - 1) return;
-	            this.index++;
-	            this.indicesByKey[this.activeKey] = this.index;
-	            this.load(this.stack[this.index]);
+            this.index++;
+            this.indicesByKey[this.activeKey] = this.index;
+            this.load(this.stack[this.index]);
           },
 
-          load: function (jsonStr) {
+          load: async function (jsonStr) {
+            let entry = null;
+            try {
+              entry = JSON.parse(jsonStr);
+            } catch (error) {}
+            if (entry && entry.kind === "template-state") {
+              this.locked = true;
+              try {
+                await App.batch.restoreDesignSnapshot(entry);
+              } finally {
+                this.locked = false;
+                this.updateUI();
+                App.draft.schedule();
+              }
+              return;
+            }
+
+            // 兼容尚未建立模板时的画布快照
             this.locked = true;
-	            this._ensure(this._key());
+            this._ensure(this._key());
             App.canvas.loadFromJSON(jsonStr, () => {
               App.paper.drawGrid();
               App.canvas.renderAll();
               App.ui.updateLayerList();
               App.ui.updateInspector();
               this.locked = false;
-	              this.indicesByKey[this.activeKey] = this.index;
-	              if (App.state.paperType === "label" && App.state.label.mode === "preview") {
-	                App.batch.captureLabelInstance(App.batch.state.activeInstanceId);
-	              } else {
-	                App.batch.captureActive();
-	              }
+              this.indicesByKey[this.activeKey] = this.index;
+              if (App.state.paperType === "label" && App.state.label.mode === "preview") {
+                App.batch.captureLabelInstance(App.batch.state.activeInstanceId);
+              } else {
+                App.batch.captureActive();
+              }
               this.updateUI();
-	              App.draft.schedule();
+              App.draft.schedule();
             });
           },
         },
@@ -1413,6 +1516,8 @@
           _identityFallback: false,
           _restoreInstanceId: "",
           _labelHistory: Object.create(null),
+          _exceptionMode: "",
+          _legacyResolver: null,
 
           get state() {
             return App.state.batch;
@@ -1489,6 +1594,7 @@
 
           reset: function () {
             App.state.batch = {
+              formatVersion: 2,
               templateId: "",
               templateRevision: 0,
               templateData: null,
@@ -1496,43 +1602,84 @@
               activeInstanceId: "",
               activePageIndex: 0,
               instances: [],
+              pendingLegacy: null,
             };
             this._forceReload = false;
             this._identityFallback = false;
             this._restoreInstanceId = "";
             this._labelHistory = Object.create(null);
+            this._exceptionMode = "";
+            this._legacyResolver = null;
+            const legacyModal = document.getElementById("legacyOverrideModal");
+            if (legacyModal) {
+              legacyModal.classList.add("hidden");
+              legacyModal.classList.remove("flex");
+            }
+          },
+
+          _pageNumberOf: function (instance) {
+            const index = Number.isInteger(instance?.source?.itemIndex) ? instance.source.itemIndex : instance?.pageIndex || 0;
+            return index + 1;
           },
 
           loadState: function (batchData) {
             if (!batchData || !batchData.templateData) return false;
             const incoming = this._clone(batchData);
             incoming.templateData = this._sanitizeTemplateData(incoming.templateData);
+            const isLegacy = !(Number(incoming.formatVersion) >= 2);
+            const legacyEntries = [];
             if (Array.isArray(incoming.instances)) {
               incoming.instances.forEach((instance) => {
-                instance.overrides = this._sanitizeOverridesForStorage(instance.overrides);
+                instance.overrides = this._sanitizeOverridesForStorage(instance.overrides) || this._emptyOverrides();
+                if (isLegacy && this._hasOverrides(instance)) {
+                  legacyEntries.push({
+                    instanceId: instance.id,
+                    pageNumber: this._pageNumberOf(instance),
+                    overrides: this._clone(instance.overrides),
+                  });
+                }
               });
             }
             this._assignObjectIds(incoming.templateData.objects);
+            const instances = Array.isArray(incoming.instances) ? incoming.instances : [];
+            // 旧格式的覆盖无法区分“普通编辑自动产生”和“用户真正想要的单页例外”，
+            // 先隔离而不是继续让它们压住模板，等载入完成后由用户明确选择迁移方式。
+            if (isLegacy) {
+              instances.forEach((instance) => {
+                instance.overrides = this._emptyOverrides();
+                instance._baseline = null;
+              });
+            }
             App.state.batch = {
+              formatVersion: 2,
               templateId: incoming.templateId || this._newId(),
               templateRevision: incoming.templateRevision || 1,
               templateData: incoming.templateData,
               identity: incoming.identity || { sheet: "", field: "" },
               activeInstanceId: "",
               activePageIndex: incoming.activePageIndex || 0,
-              instances: Array.isArray(incoming.instances) ? incoming.instances : [],
+              instances,
+              pendingLegacy: isLegacy && legacyEntries.length
+                ? {
+                    entries: legacyEntries,
+                    activeInstanceId: incoming.activeInstanceId || "",
+                    activePageIndex: incoming.activePageIndex || 0,
+                  }
+                : null,
             };
             if (App.state.batch.identity.field) {
               App.state.dataSource.identityField = App.state.batch.identity.field;
             }
             this._restoreInstanceId = incoming.activeInstanceId || "";
             this._forceReload = true;
+            this._exceptionMode = "";
             return true;
           },
 
           serializeState: function () {
             const state = this.state;
             return {
+              formatVersion: 2,
               templateId: state.templateId,
               templateRevision: state.templateRevision || 1,
               templateData: this._sanitizeTemplateData(state.templateData),
@@ -1559,6 +1706,7 @@
               sheet: App.state.dataSource.currentSheet || "",
               field: App.state.dataSource.identityField || "",
             };
+            App.history?.seedTemplateBaseline?.();
             return templateData;
           },
 
@@ -1580,6 +1728,7 @@
             this.state.activeInstanceId = instance.id;
             this.state.activePageIndex = pageIndex;
             instance._baseline = this._canvasJson();
+            if (App.history?.seedTemplateBaseline) App.history.seedTemplateBaseline();
             if (App.history?.switchTo) App.history.switchTo(instance.id, JSON.stringify(instance._baseline));
             this.updateUI();
             return true;
@@ -2048,6 +2197,7 @@
               await this._hydrateCanvas(instance);
               this._setBatchEditable();
               instance._baseline = this._canvasJson();
+              if (this._exceptionMode && this._exceptionMode !== instance.id) this._exceptionMode = "";
               this.state.activeInstanceId = instance.id;
               this.state.activePageIndex = instance.pageIndex || 0;
               App.state.currentDataIndex = this.state.activePageIndex;
@@ -2356,42 +2506,16 @@
             return `第 ${numbers.slice(0, maxVisible).join("、")} 页等 ${numbers.length} 页`;
           },
 
-          // 序列文本的数量是分页依据：优先采用当前页尚未落盘的设置，
-          // 其次是已记录在实例上的设置；都没有时才回到模板默认值
+          // 序列数量是模板级规则：普通编辑与显式例外都会直接更新模板，
+          // 分页只读取模板，不再让某个实例遗留的 serialConfig 覆盖影响总页数。
           getEffectiveSerialCount: function () {
             const template = this.state.templateData;
             if (!template || !Array.isArray(template.objects)) return 0;
-            const instances = this.state.instances || [];
-            const active = instances.find((item) => item.id === this.state.activeInstanceId) || null;
-            const liveById = new Map();
-            if (active && App.canvas?.getObjects) {
-              App.canvas.getObjects().forEach((obj) => {
-                if (obj?.isSerialNumber && obj.serialConfig) liveById.set(obj.id, obj.serialConfig.generateCount);
-              });
-            }
             let overall = 0;
             template.objects.forEach((obj) => {
               if (!obj?.isSerialNumber) return;
-              const baseCount = Number(obj.serialConfig?.generateCount) || 1;
-              const candidates = [];
-              let activeCandidate = null;
-              instances.forEach((instance) => {
-                const patch = instance.overrides?.props?.[obj.id]?.serialConfig;
-                if (!patch || patch.generateCount === undefined) return;
-                let count = Number(patch.generateCount);
-                if (active && instance.id === active.id && liveById.has(obj.id)) {
-                  count = Number(liveById.get(obj.id));
-                }
-                if (!Number.isFinite(count) || count < 1) return;
-                if (active && instance.id === active.id) activeCandidate = count;
-                else candidates.push(count);
-              });
-              if (activeCandidate === null && active && liveById.has(obj.id)) {
-                const liveCount = Number(liveById.get(obj.id));
-                if (Number.isFinite(liveCount) && liveCount >= 1 && liveCount !== baseCount) activeCandidate = liveCount;
-              }
-              const effective = activeCandidate !== null ? activeCandidate : candidates.length ? Math.max(...candidates) : baseCount;
-              overall = Math.max(overall, effective);
+              const count = Number(obj.serialConfig?.generateCount) || 1;
+              if (count > overall) overall = count;
             });
             return overall;
           },
@@ -2541,6 +2665,15 @@
             const retained = this._emptyOverrides();
             const byId = new Map(template.objects.map((obj) => [obj.id, obj]));
             let changed = false;
+            const applied = {
+              binding: new Set(),
+              props: {},
+              content: {},
+              cells: {},
+              addedIds: new Set(),
+              removedIds: new Set(),
+              order: false,
+            };
 
             Object.keys(overrides.binding || {}).forEach((id) => {
               const target = byId.get(id);
@@ -2548,6 +2681,7 @@
               const binding = overrides.binding[id];
               if (binding === null || binding === undefined) delete target.dataBinding;
               else target.dataBinding = this._clone(binding);
+              applied.binding.add(id);
               changed = true;
             });
 
@@ -2557,6 +2691,7 @@
               const patch = this._templatePropPatch(target, overrides.props[id] || {});
               if (!Object.keys(patch).length) return;
               this._deepMerge(target, patch);
+              applied.props[id] = Object.keys(patch);
               changed = true;
             });
 
@@ -2567,14 +2702,17 @@
               if (Object.keys(parts.retained).length) retained.content[id] = this._clone(parts.retained);
               const patch = parts.promoted;
               if (!Object.keys(patch).length) return;
+              const contentApplied = { keys: new Set(), cells: new Set() };
               if (patch.prefixRaw !== undefined) {
                 target.prefixRaw = patch.prefixRaw;
                 target.prefix = patch.prefixRaw;
+                contentApplied.keys.add("prefixRaw");
                 changed = true;
               }
               if (patch.suffixRaw !== undefined) {
                 target.suffixRaw = patch.suffixRaw;
                 target.suffix = patch.suffixRaw;
+                contentApplied.keys.add("suffixRaw");
                 changed = true;
               }
               if (patch.rawContent !== undefined) {
@@ -2583,6 +2721,7 @@
                 const suf = target.suffixRaw !== undefined ? target.suffixRaw : target.suffix || "";
                 if (["i-text", "textbox", "text"].includes(target.type)) target.text = pre + patch.rawContent + suf;
                 if (target.isBarcode && target.barcodeConfig) target.barcodeConfig.text = pre + patch.rawContent + suf;
+                contentApplied.keys.add("rawContent");
                 changed = true;
               }
               if (patch.cells) {
@@ -2592,27 +2731,35 @@
                   const text = patch.cells[key]?.text;
                   if (!cell || text === undefined) return;
                   cell.text = text;
+                  contentApplied.cells.add(key);
                   changed = true;
                 });
               }
+              applied.content[id] = contentApplied;
             });
 
             const removed = new Set(overrides.removedIds || []);
             if (removed.size) {
               const before = template.objects.length;
-              template.objects = template.objects.filter((obj) => !removed.has(obj.id));
+              template.objects = template.objects.filter((obj) => {
+                if (!removed.has(obj.id)) return true;
+                applied.removedIds.add(obj.id);
+                return false;
+              });
               if (template.objects.length !== before) changed = true;
             }
 
             const usedIds = new Set(template.objects.map((obj) => obj.id).filter(Boolean));
             (overrides.added || []).forEach((obj) => {
               if (!obj) return;
+              const originalId = obj.id || "";
               const copy = this._sanitizeTemplateObject(this._clone(obj));
               delete copy.batchInstanceId;
               delete copy.batchLabelOrigin;
               delete copy.templateObjectId;
               if (!copy.id || usedIds.has(copy.id)) copy.id = this._newId();
               usedIds.add(copy.id);
+              applied.addedIds.add(originalId);
               template.objects.push(copy);
               changed = true;
             });
@@ -2635,11 +2782,14 @@
                 }
               });
               const oldOrder = template.objects.map((obj) => obj.id);
-              if (ordered.some((obj, index) => obj.id !== oldOrder[index])) changed = true;
+              if (ordered.some((obj, index) => obj.id !== oldOrder[index])) {
+                changed = true;
+                applied.order = true;
+              }
               template.objects = ordered;
             }
 
-            return { template, retained, changed };
+            return { template, retained, changed, applied };
           },
 
           // 模板更新后，把其他实例已有的覆盖重新对照新模板归一化，避免冗余覆盖造成假阳性标记
@@ -2678,21 +2828,380 @@
             return new Set(Object.keys(cells).filter((key) => cells[key]?.text !== undefined));
           },
 
-          captureActive: function () {
-            if (this._loading || App.history.locked) return;
-            if (App.state.paperType === "label" && App.state.label.mode === "preview") return;
-            const instance = this.state.instances.find((item) => item.id === this.state.activeInstanceId);
-            if (!instance || !instance._baseline) return;
-            const current = this._canvasJson();
-            const defaultInstance = {
-              ...instance,
-              overrides: { props: {}, content: {}, binding: {}, added: [], removedIds: [], order: [] },
-            };
-            const defaultCanvas = this.resolveInstance(defaultInstance);
-            instance.overrides = this._captureDiff(current, defaultCanvas, instance, instance._baseline);
-            instance._baseline = current;
-            this.updateUI();
+          getExceptionModeActive: function () {
+            if (App.state.paperType === "label" && App.state.label.mode === "preview") return false;
+            return !!this.state.activeInstanceId && this._exceptionMode === this.state.activeInstanceId;
           },
+
+          toggleExceptionMode: function () {
+            if (App.state.paperType === "label" && App.state.label.mode === "preview") {
+              return Utils.toast("标签预览不支持单页例外，请先切换到设计模式", "info");
+            }
+            const instance = this.state.instances.find((item) => item.id === this.state.activeInstanceId);
+            if (!instance) return Utils.toast("请先进入可编辑页面", "info");
+            const turningOn = !this.getExceptionModeActive();
+            this._exceptionMode = turningOn ? instance.id : "";
+            this.updateUI();
+            Utils.toast(
+              turningOn
+                ? "已开启仅本页例外：当前页的后续修改只作用于本页；序列规则与字段绑定仍更新模板"
+                : "已关闭仅本页例外：后续修改会更新模板并应用到全部页面",
+              "info",
+            );
+          },
+
+          // 普通模板编辑：只比较这次操作前后的画布，把用户改动的设计差异写回模板。
+          // 与 _captureDiff 不同，这里绝不把实例上已有的显式例外重新提升进模板。
+          _captureEditDiff: function (current, previous, instance) {
+            const overrides = this._emptyOverrides();
+            if (!current || !previous) return overrides;
+            const currentById = new Map((current.objects || []).map((obj) => [obj.id, obj]));
+            const previousById = new Map((previous.objects || []).map((obj) => [obj.id, obj]));
+            const liveById = new Map((App.canvas?.getObjects?.() || []).map((obj) => [obj.id, obj]));
+            previousById.forEach((obj, id) => {
+              if (!currentById.has(id)) overrides.removedIds.push(id);
+            });
+            currentById.forEach((obj, id) => {
+              if (!previousById.has(id)) overrides.added.push(this._sanitizeTemplateObject(this._clone(obj)));
+            });
+            const skip = new Set([
+              "id",
+              "selectable",
+              "evented",
+              "editable",
+              "text",
+              "rawContent",
+              "prefix",
+              "suffix",
+              "prefixRaw",
+              "suffixRaw",
+              "dataBinding",
+              "batchInstanceId",
+              "templateObjectId",
+              "batchLabelOrigin",
+            ]);
+            currentById.forEach((currentObj, id) => {
+              const previousObj = previousById.get(id);
+              if (!previousObj) return;
+              const propPatch = {};
+              const runtimeKeys = this._runtimePropKeys(currentObj, previousObj);
+              const liveObj = liveById.get(id) || currentObj;
+              const keys = new Set([...Object.keys(currentObj), ...Object.keys(previousObj)]);
+              keys.forEach((key) => {
+                if (skip.has(key)) return;
+                const isTextObject = ["i-text", "textbox", "text"].includes(currentObj.type);
+                if (isTextObject && key === "width" && !liveObj.__batchManualWidth) return;
+                if (isTextObject && key === "height" && !liveObj.__batchManualHeight) return;
+                if (runtimeKeys.always.has(key)) return;
+                if (runtimeKeys.compared.has(key)) {
+                  let runtimeUnchanged = this._same(currentObj[key], previousObj[key]);
+                  if (
+                    ["width", "height", "scaleX", "scaleY"].includes(key) &&
+                    currentObj.type === "image" &&
+                    previousObj.type === "image"
+                  ) {
+                    const visual = (obj) => ({
+                      w: (Number(obj.width) || 0) * (Number(obj.scaleX) || 0),
+                      h: (Number(obj.height) || 0) * (Number(obj.scaleY) || 0),
+                    });
+                    const now = visual(currentObj);
+                    const before = visual(previousObj);
+                    const resized =
+                      Math.abs(now.w - before.w) > Math.max(0.05, Math.abs(before.w) * 0.001) ||
+                      Math.abs(now.h - before.h) > Math.max(0.05, Math.abs(before.h) * 0.001);
+                    runtimeUnchanged = !resized;
+                  }
+                  if (!runtimeUnchanged && key === "barcodeConfig" && currentObj[key] && previousObj[key]) {
+                    const currentConfig = this._clone(currentObj[key]);
+                    const previousConfig = this._clone(previousObj[key]);
+                    delete currentConfig.text;
+                    delete previousConfig.text;
+                    runtimeUnchanged = this._same(currentConfig, previousConfig);
+                  }
+                  if (runtimeUnchanged) return;
+                }
+                if (!this._same(currentObj[key], previousObj[key])) propPatch[key] = this._clone(currentObj[key]);
+              });
+              if (Object.keys(propPatch).length) overrides.props[id] = propPatch;
+
+              if (!this._same(currentObj.dataBinding, previousObj.dataBinding)) {
+                overrides.binding[id] = this._clone(currentObj.dataBinding || null);
+              }
+
+              const content = {};
+              ["prefixRaw", "suffixRaw"].forEach((key) => {
+                if (!this._same(currentObj[key], previousObj[key])) content[key] = currentObj[key];
+              });
+              const currentRaw = currentObj.rawContent !== undefined ? currentObj.rawContent : this._rawText(currentObj);
+              const previousRaw = previousObj.rawContent !== undefined ? previousObj.rawContent : this._rawText(previousObj);
+              if (!this._same(currentRaw, previousRaw)) content.rawContent = currentRaw;
+              if (currentObj.tableData?.cells && previousObj.tableData?.cells) {
+                const cells = {};
+                currentObj.tableData.cells.forEach((row, rowIndex) => {
+                  row.forEach((cell, colIndex) => {
+                    const previousCell = previousObj.tableData.cells?.[rowIndex]?.[colIndex];
+                    if (!cell || !previousCell || cell.text === previousCell.text) return;
+                    const expected = cell.dataBinding?.type === "variable"
+                      ? this._fieldValue(cell.dataBinding.sheet || instance.source?.sheet, instance.source?.rowIndex || 0, cell.dataBinding.field)
+                      : null;
+                    if (expected !== null && String(cell.text) === String(expected)) return;
+                    cells[`${rowIndex}:${colIndex}`] = { text: cell.text };
+                  });
+                });
+                if (Object.keys(cells).length) content.cells = cells;
+              }
+              if (Object.keys(content).length) overrides.content[id] = content;
+            });
+            const previousOrder = (previous.objects || []).map((obj) => obj.id);
+            const currentOrder = (current.objects || []).map((obj) => obj.id);
+            if (!this._same(currentOrder, previousOrder)) overrides.order = currentOrder;
+            return overrides;
+          },
+
+          // 序列/页码/日期/字段绑定更新时，画布文字会随新规则重算；这部分文字变化不是用户手写内容
+          _stripRuntimeContentChanges: function (diff, current) {
+            const currentById = new Map((current.objects || []).map((obj) => [obj.id, obj]));
+            Object.keys(diff.content || {}).forEach((id) => {
+              const content = diff.content[id];
+              if (!content) return;
+              const currentObj = currentById.get(id);
+              const props = diff.props?.[id] || {};
+              const bindingChanged = Object.prototype.hasOwnProperty.call(diff.binding || {}, id);
+              const configKeys = ["serialConfig", "isSerialNumber", "pageConfig", "isDynamicPageNum", "dateConfig", "isDynamicDate", "barcodeConfig"];
+              const configChanged = bindingChanged || configKeys.some((key) => Object.prototype.hasOwnProperty.call(props, key));
+              if (content.rawContent !== undefined && currentObj && this._isPageContentLockedObject(currentObj) && configChanged) {
+                delete content.rawContent;
+              }
+              if (!Object.keys(content).length) delete diff.content[id];
+            });
+          },
+
+          _hasIgnoredDerivedContent: function (diff, current) {
+            const templateById = new Map((this.state.templateData?.objects || []).map((obj) => [obj.id, obj]));
+            const currentById = new Map((current.objects || []).map((obj) => [obj.id, obj]));
+            let ignored = false;
+            Object.keys(diff.content || {}).forEach((id) => {
+              const patch = diff.content[id] || {};
+              const target = templateById.get(id) || currentById.get(id);
+              if (!target) return;
+              if (patch.rawContent !== undefined && this._isDerivedContentObject(target)) ignored = true;
+              if (patch.cells && target.isTable) {
+                Object.keys(patch.cells).forEach((key) => {
+                  const [rowIndex, colIndex] = key.split(":").map(Number);
+                  const cell = target.tableData?.cells?.[rowIndex]?.[colIndex];
+                  if (!cell || this._isDerivedContentCell(cell)) ignored = true;
+                });
+              }
+            });
+            return ignored;
+          },
+
+          _clearActiveOverridesForAppliedEdit: function (instance, applied) {
+            if (!instance || !applied || !instance.overrides) return;
+            const ov = instance.overrides;
+            ov.props ||= {};
+            ov.content ||= {};
+            ov.binding ||= {};
+            ov.added ||= [];
+            ov.removedIds ||= [];
+            (applied.binding || new Set()).forEach((id) => {
+              delete ov.binding[id];
+            });
+            Object.keys(applied.props || {}).forEach((id) => {
+              const patch = ov.props[id];
+              if (!patch) return;
+              (applied.props[id] || []).forEach((key) => {
+                delete patch[key];
+              });
+              if (!Object.keys(patch).length) delete ov.props[id];
+            });
+            Object.keys(applied.content || {}).forEach((id) => {
+              const patch = ov.content[id];
+              if (!patch) return;
+              const info = applied.content[id];
+              (info.keys || new Set()).forEach((key) => {
+                delete patch[key];
+              });
+              if (patch.cells && info.cells?.size) {
+                info.cells.forEach((key) => {
+                  delete patch.cells[key];
+                });
+                if (!Object.keys(patch.cells).length) delete patch.cells;
+              }
+              if (!Object.keys(patch).length) delete ov.content[id];
+            });
+            (applied.addedIds || new Set()).forEach((id) => {
+              if (!id) return;
+              ov.added = ov.added.filter((obj) => obj.id !== id);
+              ov.removedIds = ov.removedIds.filter((item) => item !== id);
+            });
+            (applied.removedIds || new Set()).forEach((id) => {
+              ov.removedIds = ov.removedIds.filter((item) => item !== id);
+            });
+            if (applied.order) ov.order = [];
+          },
+
+          _reconcileAfterTemplateChange: function (instance) {
+            const totalPages = Math.max(1, App.dataSource.calculateTotalPages());
+            let pageIndex = Math.max(0, Number(this.state.activePageIndex) || 0);
+            let clamped = false;
+            if (pageIndex > totalPages - 1) {
+              pageIndex = totalPages - 1;
+              clamped = true;
+              this.state.activePageIndex = pageIndex;
+              App.state.currentDataIndex = pageIndex;
+            }
+            this.reconcileInstances(totalPages);
+            (this.state.instances || []).forEach((other) => {
+              if (other.id !== instance.id) other._baseline = null;
+            });
+            this.updateUI();
+            if (App.dataSource?.updateNavUI) App.dataSource.updateNavUI();
+            return { totalPages, clamped };
+          },
+
+          _commitTemplateEdit: function (instance, current) {
+            const previous = instance._baseline;
+            const diff = this._captureEditDiff(current, previous, instance);
+            this._stripRuntimeContentChanges(diff, current);
+            const ignoredDerived = this._hasIgnoredDerivedContent(diff, current);
+            let templateChanged = false;
+            let clamped = false;
+            if (this._hasOverrides({ overrides: diff })) {
+              const promotion = this._collectTemplatePromotion({ ...instance, overrides: diff });
+              if (promotion?.changed) {
+                this.state.templateData = this._sanitizeTemplateData(promotion.template);
+                this.state.templateRevision = Math.max(1, this.state.templateRevision || 0) + 1;
+                this._clearActiveOverridesForAppliedEdit(instance, promotion.applied);
+                templateChanged = true;
+                clamped = this._reconcileAfterTemplateChange(instance).clamped;
+              }
+            }
+            instance._baseline = current;
+            if (!templateChanged) this.updateUI();
+            // 普通模板编辑是高频操作，不再每次保存都弹“已应用到全部页面”。
+            // 只有需要用户注意的例外情况（绑定字段手写内容被恢复）才给出提示。
+            let message = "";
+            if (ignoredDerived) {
+              message = templateChanged
+                ? "设计修改已应用到全部页面；绑定字段的手写内容未写入模板，已恢复当前行显示"
+                : "绑定字段的内容由数据源驱动，已恢复当前行显示；如需仅本页改写，请先开启“仅本页例外”";
+            }
+            return {
+              changed: templateChanged,
+              templateChanged,
+              ignoredDerived,
+              needsReload: ignoredDerived || clamped,
+              message,
+              toastType: "info",
+            };
+          },
+
+          // 显式“仅本页例外”：版式、增删、顺序与绑定内容只写入当前实例覆盖；
+          // 字段绑定、序列规则和前后缀仍按模板级规则处理，避免再次留下会压住模板的旧覆盖。
+          _commitExplicitEdit: function (instance, current) {
+            const previous = instance._baseline;
+            const liveDiff = this._captureEditDiff(current, previous, instance);
+            const templateOnly = this._emptyOverrides();
+            Object.keys(liveDiff.binding || {}).forEach((id) => {
+              templateOnly.binding[id] = this._clone(liveDiff.binding[id]);
+            });
+            Object.keys(liveDiff.props || {}).forEach((id) => {
+              const patch = liveDiff.props[id] || {};
+              const rulePatch = {};
+              ["isSerialNumber", "serialConfig"].forEach((key) => {
+                if (Object.prototype.hasOwnProperty.call(patch, key)) rulePatch[key] = this._clone(patch[key]);
+              });
+              if (Object.keys(rulePatch).length) templateOnly.props[id] = rulePatch;
+            });
+            Object.keys(liveDiff.content || {}).forEach((id) => {
+              const patch = liveDiff.content[id] || {};
+              const rulePatch = {};
+              if (patch.prefixRaw !== undefined) rulePatch.prefixRaw = patch.prefixRaw;
+              if (patch.suffixRaw !== undefined) rulePatch.suffixRaw = patch.suffixRaw;
+              if (Object.keys(rulePatch).length) templateOnly.content[id] = rulePatch;
+            });
+            let templateChanged = false;
+            let clamped = false;
+            if (this._hasOverrides({ overrides: templateOnly })) {
+              const promotion = this._collectTemplatePromotion({ ...instance, overrides: templateOnly });
+              if (promotion?.changed) {
+                this.state.templateData = this._sanitizeTemplateData(promotion.template);
+                this.state.templateRevision = Math.max(1, this.state.templateRevision || 0) + 1;
+                this._clearActiveOverridesForAppliedEdit(instance, promotion.applied);
+                templateChanged = true;
+                clamped = this._reconcileAfterTemplateChange(instance).clamped;
+              }
+            }
+            const defaultInstance = { ...instance, overrides: this._emptyOverrides() };
+            const defaultCanvas = this.resolveInstance(defaultInstance);
+            const overrides = this._captureDiff(current, defaultCanvas, instance, previous);
+            Object.keys(overrides.props || {}).forEach((id) => {
+              const patch = overrides.props[id];
+              if (!patch) return;
+              delete patch.serialConfig;
+              delete patch.isSerialNumber;
+              if (!Object.keys(patch).length) delete overrides.props[id];
+            });
+            const previousOverrides = JSON.stringify(instance.overrides || this._emptyOverrides());
+            instance.overrides = overrides;
+            instance._baseline = current;
+            const exceptionChanged = previousOverrides !== JSON.stringify(overrides || {});
+            if (!templateChanged) this.updateUI();
+            // 开关本身已有状态高亮，例外面板也会即时更新，不再为每次修改重复弹提示。
+            return { changed: templateChanged || exceptionChanged, templateChanged, needsReload: clamped };
+          },
+
+          commitActiveEdit: function () {
+            if (App.state.paperType === "label" && App.state.label.mode === "preview") return { changed: false };
+            const instance = this.state.instances.find((item) => item.id === this.state.activeInstanceId);
+            if (!instance || !instance._baseline) return { changed: false };
+            const current = this._canvasJson();
+            if (this.getExceptionModeActive()) return this._commitExplicitEdit(instance, current);
+            return this._commitTemplateEdit(instance, current);
+          },
+
+          // 所有需要“先保存当前页”的入口都走统一提交：普通模式写模板，只有显式例外模式写覆盖
+          captureActive: function () {
+            if (this._loading || App.history.locked) return { changed: false };
+            if (App.state.paperType === "label" && App.state.label.mode === "preview") return { changed: false };
+            if (!this.state.templateData) return { changed: false };
+            if (!this.state.activeInstanceId) this.ensureActivePageBaseline();
+            return this.commitActiveEdit();
+          },
+
+          reloadActiveFromTemplate: async function () {
+            if (App.state.paperType === "label" && App.state.label.mode === "preview") return;
+            if (!this.state.templateData) return;
+            const wasLocked = App.history.locked;
+            App.history.locked = true;
+            try {
+              this._forceReload = true;
+              await App.dataSource.renderPage(this.state.activePageIndex || App.state.currentDataIndex || 0);
+            } catch (error) {
+              console.warn("刷新模板页面失败", error);
+            } finally {
+              App.history.locked = wasLocked;
+              this.updateUI();
+            }
+          },
+
+          restoreDesignSnapshot: async function (snapshot) {
+            if (!snapshot || !snapshot.templateData) return;
+            this.state.templateData = this._sanitizeTemplateData(snapshot.templateData);
+            this._assignObjectIds(this.state.templateData.objects || []);
+            this.state.templateRevision = snapshot.templateRevision || 1;
+            if (snapshot.templateId) this.state.templateId = snapshot.templateId;
+            const savedOverrides = snapshot.overrides || {};
+            (this.state.instances || []).forEach((instance) => {
+              instance.overrides = savedOverrides[instance.id]
+                ? this._sanitizeOverridesForStorage(this._clone(savedOverrides[instance.id]))
+                : this._emptyOverrides();
+              instance._baseline = null;
+            });
+            await this.reloadActiveFromTemplate();
+          },
+
 
           captureLabelObject: function (obj) {
 	            if (this._rendering) return;
@@ -2975,83 +3484,82 @@
 
           clearCurrentOverrides: async function () {
             if (App.state.paperType === "label" && App.state.label.mode === "preview") {
-	              const id = App.canvas.getActiveObject()?.batchInstanceId || this.state.activeInstanceId;
+              const id = App.canvas.getActiveObject()?.batchInstanceId || this.state.activeInstanceId;
               const instance = this.state.instances.find((item) => item.id === id);
               if (!instance) return Utils.toast("请先选中一个标签", "info");
-              instance.overrides = { props: {}, content: {}, binding: {}, added: [], removedIds: [], order: [] };
-	              this.recordLabelHistory(instance.id);
+              instance.overrides = this._emptyOverrides();
+              this.recordLabelHistory(instance.id);
               App.label.renderPreview();
               App.draft.schedule();
               return;
             }
             const instance = this.state.instances.find((item) => item.id === this.state.activeInstanceId);
             if (!instance) return;
-            instance.overrides = { props: {}, content: {}, binding: {}, added: [], removedIds: [], order: [] };
+            instance.overrides = this._emptyOverrides();
             instance._baseline = null;
+            this._exceptionMode = "";
             this._forceReload = true;
             await App.dataSource.renderPage(this.state.activePageIndex || 0);
-            Utils.toast("已清除当前页面个性化设置");
+            App.history.saveTemplateState?.();
+            this.updateUI();
+            Utils.toast("已清除当前页的单页例外，恢复为模板默认", "success");
           },
 
-          // 将指定页面恢复为模板默认；用于清理其他已修改页，或从总览中逐页恢复
+          // 清除指定页面的显式例外，让它重新使用当前模板
           clearPageOverrides: async function (instanceId) {
             if (App.state.paperType === "label" && App.state.label.mode === "preview") return;
             const instance = this.state.instances.find((item) => item.id === instanceId);
             if (!instance || !this._hasOverrides(instance)) return;
-            const pageNumber = (Number.isInteger(instance.source?.itemIndex) ? instance.source.itemIndex : instance.pageIndex || 0) + 1;
+            const pageNumber = this._pageNumberOf(instance);
             const wasActive = instance.id === this.state.activeInstanceId;
             instance.overrides = this._emptyOverrides();
             instance._baseline = null;
-            App.history.clearKey?.(instance.id);
             if (wasActive) {
+              this._exceptionMode = "";
               this._forceReload = true;
               await App.dataSource.renderPage(this.state.activePageIndex || 0);
             }
-            App.state.hasUnsavedChanges = true;
-            App.draft.schedule();
+            App.history.saveTemplateState?.();
             this.updateUI();
-            Utils.toast(`第 ${pageNumber} 页已恢复为模板默认`, "success");
+            Utils.toast(`第 ${pageNumber} 页已清除单页例外，恢复为模板默认`, "success");
           },
 
           resetOtherPageOverrides: async function () {
             if (App.state.paperType === "label" && App.state.label.mode === "preview") return;
             const activeId = this.state.activeInstanceId;
             const targets = this.state.instances.filter((item) => item.id !== activeId && this._hasOverrides(item));
-            if (!targets.length) return Utils.toast("没有其他已修改的页面", "info");
+            if (!targets.length) return Utils.toast("没有其他页面的单页例外", "info");
             const pages = targets
-              .map((instance) => (Number.isInteger(instance.source?.itemIndex) ? instance.source.itemIndex : instance.pageIndex || 0) + 1)
+              .map((instance) => this._pageNumberOf(instance))
               .sort((a, b) => a - b)
               .map((pageNumber) => `第 ${pageNumber} 页`)
               .join("、");
-            if (!window.confirm(`确定将其他已修改页面恢复为当前模板的默认内容吗？\n${pages}`)) return;
+            if (!window.confirm(`确定清除其他页面的单页例外，让它们恢复为当前模板默认吗？\n${pages}`)) return;
             targets.forEach((instance) => {
               instance.overrides = this._emptyOverrides();
               instance._baseline = null;
-              App.history.clearKey?.(instance.id);
             });
-            App.state.hasUnsavedChanges = true;
-            App.draft.schedule();
+            App.history.saveTemplateState?.();
             this.updateUI();
-            Utils.toast(`已将其余 ${targets.length} 个页面恢复为模板默认`, "success");
+            Utils.toast(`已清除其余 ${targets.length} 个页面的单页例外，全部使用当前模板`, "success");
           },
 
-          // 模板更新后可一键把全部页面（含仍保留个性化的页面）恢复为模板默认
+          // 用当前模板刷新所有页面，并清除全部显式单页例外
           resetAllOverrides: async function () {
             if (App.state.paperType === "label" && App.state.label.mode === "preview") return;
             const targets = this.state.instances.filter((item) => this._hasOverrides(item));
-            if (!targets.length) return Utils.toast("当前没有需要恢复的页面修改", "info");
-            if (!window.confirm("确定将所有页面恢复为当前模板的默认内容吗？\n所有页面尚未同步的单独修改都会被清除。")) return;
+            if (!targets.length) return Utils.toast("当前没有单页例外，所有页面都使用模板", "info");
+            if (!window.confirm("确定清除所有页面的单页例外吗？\n模板本身不会改变，清除后所有页面都会重新使用当前模板。")) return;
             this.state.instances.forEach((instance) => {
               instance.overrides = this._emptyOverrides();
               instance._baseline = null;
             });
-            if (App.history.resetAll) App.history.resetAll();
+            this._exceptionMode = "";
             this._forceReload = true;
             await App.dataSource.renderPage(this.state.activePageIndex || 0);
-            App.state.hasUnsavedChanges = true;
-            App.draft.schedule();
+            App.history.saveTemplateState?.();
             this.updateUI();
-            Utils.toast("已将所有页面恢复为模板默认", "success");
+            Utils.toast(`已清除 ${targets.length} 个页面的单页例外，全部使用当前模板`, "success");
           },
 
           clearSelectedContentOverride: async function () {
@@ -3068,56 +3576,125 @@
               instance._baseline = null;
               this._forceReload = true;
               await App.dataSource.renderPage(this.state.activePageIndex || 0);
+              App.history.saveTemplateState?.();
+              this.updateUI();
             }
             App.draft.schedule();
           },
 
+          // 普通编辑已直接写入模板；这个按钮现在只负责用模板刷新所有页面并清除显式例外
           applyToTemplate: async function () {
             if (App.state.paperType === "label" && App.state.label.mode === "preview") {
               return Utils.toast("请先切换到设计模式修改模板", "info");
             }
-            if (!this.state.activeInstanceId) return;
+            if (!this.state.activeInstanceId) return Utils.toast("请先进入可编辑页面", "info");
             this.captureActive();
-            const instance = this.state.instances.find((item) => item.id === this.state.activeInstanceId);
-            if (!instance) return;
-            const promotion = this._collectTemplatePromotion(instance);
-            if (!promotion || !promotion.changed) {
-              this.updateUI();
-              return Utils.toast("当前页没有可同步到模板的修改", "info");
-            }
             const totalPages = Math.max(1, App.dataSource.calculateTotalPages());
             const modifiedPages = this.getModifiedInstances(totalPages);
-            const others = modifiedPages.filter((item) => item.instanceId !== instance.id);
-            let message = "将把当前页的修改写入模板";
-            if (totalPages > 1) {
-              message += `，并应用到其余 ${Math.max(0, totalPages - 1 - others.length)} 个未单独设置的页面`;
+            if (!modifiedPages.length) {
+              this.updateUI();
+              return Utils.toast("所有页面已与模板一致，没有需要清除的单页例外", "info");
             }
-            if (others.length) {
-              message += `；另有 ${others.length} 个已单独设置的页面会保留自己的修改（${others.map((item) => `第 ${item.pageNumber} 页`).join("、")}）`;
-            }
-            message += "。是否继续？";
+            const pagesText = modifiedPages.map((item) => `第 ${item.pageNumber} 页`).join("、");
+            const message = `当前模板已包含普通编辑。是否用模板刷新全部 ${totalPages} 个页面，并清除以下 ${modifiedPages.length} 个页面的单页例外？\n${pagesText}`;
             if (!window.confirm(message)) return;
-
-            this.state.templateData = this._sanitizeTemplateData(promotion.template);
-            this.state.templateRevision = (this.state.templateRevision || 1) + 1;
-            // 已提升的修改不再属于源页覆盖；仅保留绑定字段等只能作用于当前页的内容锁
-            instance.overrides = promotion.retained;
-            instance._baseline = null;
-            this._rebaseInactiveInstances(instance.id);
-            // 模板级更新无法由单个实例的撤销栈完整回滚，清空旧快照避免局部撤销
-            if (App.history.resetAll) App.history.resetAll();
+            this.state.instances.forEach((instance) => {
+              instance.overrides = this._emptyOverrides();
+              instance._baseline = null;
+            });
+            this._exceptionMode = "";
             this._forceReload = true;
             await App.dataSource.renderPage(this.state.activePageIndex || 0);
+            App.history.saveTemplateState?.();
+            this.updateUI();
             App.state.hasUnsavedChanges = true;
             App.draft.schedule();
+            Utils.toast(`已清除 ${modifiedPages.length} 个页面的单页例外，全部 ${totalPages} 个页面使用当前模板`, "success");
+          },
 
-            const remaining = this.getModifiedInstances(Math.max(1, App.dataSource.calculateTotalPages()));
-            const syncedCount = Math.max(0, totalPages - remaining.length);
-            const keptText = remaining.map((item) => `第 ${item.pageNumber} 页`).join("、");
-            const result =
-              `模板已更新：${syncedCount} 个页面已同步` +
-              (remaining.length ? `；${remaining.length} 个已单独设置的页面保留（${keptText}）` : "");
-            Utils.toast(result, remaining.length ? "info" : "success");
+          _legacyEntryForPromotion: function (pending) {
+            if (!pending) return null;
+            const byId = pending.entries.find((entry) => entry.instanceId === pending.activeInstanceId);
+            if (byId) return byId;
+            const pageNumber = (Number(pending.activePageIndex) || 0) + 1;
+            return pending.entries.find((entry) => entry.pageNumber === pageNumber) || null;
+          },
+
+          promptLegacyMigration: function () {
+            const pending = this.state.pendingLegacy;
+            if (!pending || !pending.entries.length) return Promise.resolve(null);
+            const modal = document.getElementById("legacyOverrideModal");
+            const summary = document.getElementById("legacyOverrideSummary");
+            const promoteBtn = document.getElementById("legacyPromoteBtn");
+            const pages = pending.entries.map((entry) => `第 ${entry.pageNumber} 页`).join("、");
+            if (summary) {
+              summary.textContent = `检测到旧版本在 ${pending.entries.length} 个页面留下了覆盖：${pages}。这些覆盖当时由普通编辑自动产生，无法可靠区分哪些是您有意的单页设置。`;
+            }
+            const activeEntry = this._legacyEntryForPromotion(pending);
+            if (promoteBtn) {
+              promoteBtn.textContent = activeEntry
+                ? `以第 ${activeEntry.pageNumber} 页（当前页）为准设为全局模板`
+                : "以当前页为准设为全局模板";
+            }
+            if (!modal) {
+              const fallback = window.confirm("检测到旧版本页面覆盖。点击“确定”以当前页为准设为全局模板并清理旧覆盖，点击“取消”全部恢复模板默认。");
+              return Promise.resolve(fallback ? "promote" : "reset");
+            }
+            modal.classList.remove("hidden");
+            modal.classList.add("flex");
+            return new Promise((resolve) => {
+              this._legacyResolver = resolve;
+            });
+          },
+
+          chooseLegacyMigration: function (choice) {
+            const modal = document.getElementById("legacyOverrideModal");
+            if (modal) {
+              modal.classList.add("hidden");
+              modal.classList.remove("flex");
+            }
+            const resolver = this._legacyResolver;
+            this._legacyResolver = null;
+            if (resolver) resolver(choice === "promote" ? "promote" : "reset");
+          },
+
+          resolveLegacyMigration: async function (choice) {
+            const pending = this.state.pendingLegacy;
+            if (!pending) return false;
+            if (choice === "promote") {
+              const entry = this._legacyEntryForPromotion(pending);
+              if (!entry) {
+                Utils.toast("当前页没有旧覆盖，已全部恢复为模板默认", "info");
+              } else {
+                const instance = this.state.instances.find((item) => item.id === entry.instanceId) || {
+                  id: entry.instanceId,
+                  source: { sheet: App.state.dataSource.currentSheet || "", rowIndex: 0, copyIndex: 0, copies: 1, itemIndex: 0 },
+                  pageIndex: 0,
+                  totalPages: 1,
+                  overrides: this._emptyOverrides(),
+                };
+                const promotion = this._collectTemplatePromotion({ ...instance, overrides: this._clone(entry.overrides) });
+                if (promotion?.changed) {
+                  this.state.templateData = this._sanitizeTemplateData(promotion.template);
+                  this.state.templateRevision = Math.max(1, this.state.templateRevision || 0) + 1;
+                }
+              }
+            }
+            // 无论选择哪种方式，旧逻辑自动产生的覆盖都会全部清除；新格式只保存显式单页例外
+            this.state.instances.forEach((instance) => {
+              instance.overrides = this._emptyOverrides();
+              instance._baseline = null;
+            });
+            this.state.pendingLegacy = null;
+            this._exceptionMode = "";
+            this._forceReload = true;
+            try {
+              await App.dataSource.renderPage(this.state.activePageIndex || App.state.currentDataIndex || 0);
+            } catch (error) {
+              console.warn("迁移后刷新页面失败", error);
+            }
+            this.updateUI();
+            return true;
           },
 
           closeOverridePanel: function () {
@@ -3168,7 +3745,7 @@
             }
             const activeId = this.state.activeInstanceId;
             const title = document.getElementById("vdpOverrideTitle");
-            if (title) title.textContent = `已修改页面（${modifiedPages.length}）`;
+            if (title) title.textContent = `单页例外（${modifiedPages.length}）`;
             listEl.innerHTML = modifiedPages
               .map((item) => {
                 const isActive = item.instanceId === activeId;
@@ -3180,7 +3757,7 @@
                     </span>
                     <i class="ph ph-caret-right text-xs text-amber-300"></i>
                   </button>
-                  <button type="button" onclick="App.batch.clearPageOverrides('${item.instanceId}')" class="mr-1 p-1.5 shrink-0 rounded-lg text-amber-500 hover:text-red-600 hover:bg-red-50 transition" title="将第 ${item.pageNumber} 页恢复为模板默认">
+                  <button type="button" onclick="App.batch.clearPageOverrides('${item.instanceId}')" class="mr-1 p-1.5 shrink-0 rounded-lg text-amber-500 hover:text-red-600 hover:bg-red-50 transition" title="清除第 ${item.pageNumber} 页的单页例外，恢复为模板默认">
                     <i class="ph ph-arrow-counter-clockwise text-xs"></i>
                   </button>
                 </div>`;
@@ -3222,11 +3799,14 @@
             const instance = this.state.instances.find((item) => item.id === this.state.activeInstanceId);
             const active = !!instance;
             const customized = this._hasOverrides(instance);
+            const exceptionModeActive = this.getExceptionModeActive();
             const isLabelPreview = App.state.paperType === "label" && App.state.label.mode === "preview";
             const modifiedPages = isLabelPreview ? [] : this.getModifiedInstances();
             const badge = document.getElementById("vdpOverrideBadge");
             const badgeText = document.getElementById("vdpOverrideBadgeText");
             const resetBtn = document.getElementById("vdpResetPageBtn");
+            const exceptionBtn = document.getElementById("vdpExceptionModeBtn");
+            const exceptionText = document.getElementById("vdpExceptionModeText");
             const applyBtn = document.getElementById("vdpApplyTemplateBtn");
             const selectedReset = document.getElementById("batchResetContentBtn");
             if (badge) {
@@ -3247,14 +3827,14 @@
                 badge.disabled = !show;
                 if (badgeText) {
                   if (activeModified) {
-                    badgeText.textContent = others.length ? `本页已修改 · 另有${this._formatModifiedPageNumbers(others, 2)}` : "本页已修改";
+                    badgeText.textContent = others.length ? `本页有例外 · 另有${this._formatModifiedPageNumbers(others, 2)}` : "本页有单页例外";
                   } else {
-                    badgeText.textContent = `其他页已修改：${this._formatModifiedPageNumbers(modifiedPages, 3)}`;
+                    badgeText.textContent = `其他页有例外：${this._formatModifiedPageNumbers(modifiedPages, 3)}`;
                   }
                 }
                 badge.title = activeModified
-                  ? `本页有单独设置${others.length ? `，其他已修改页面：${others.map((item) => `第 ${item.pageNumber} 页`).join("、")}` : ""}；点击查看并定位`
-                  : `其他页面有单独设置：${modifiedPages.map((item) => `第 ${item.pageNumber} 页`).join("、")}；点击查看并定位`;
+                  ? `本页有单页例外${others.length ? `，其他有例外的页面：${others.map((item) => `第 ${item.pageNumber} 页`).join("、")}` : ""}；点击查看并定位`
+                  : `其他页面有单页例外：${modifiedPages.map((item) => `第 ${item.pageNumber} 页`).join("、")}；点击查看并定位`;
                 if (!show) badge.setAttribute("aria-expanded", "false");
               }
             }
@@ -3264,17 +3844,30 @@
               resetBtn.classList.remove("hidden");
               resetBtn.disabled = !customized;
             }
+            if (exceptionBtn) {
+              const usable = active && !isLabelPreview;
+              exceptionBtn.disabled = !usable;
+              exceptionBtn.setAttribute("aria-pressed", exceptionModeActive ? "true" : "false");
+              ["bg-amber-500", "text-white", "hover:bg-amber-600", "ring-2", "ring-amber-200"].forEach((cls) => exceptionBtn.classList.toggle(cls, exceptionModeActive));
+              ["bg-slate-100", "text-slate-600", "hover:bg-slate-200"].forEach((cls) => exceptionBtn.classList.toggle(cls, !exceptionModeActive));
+              if (exceptionText) exceptionText.textContent = exceptionModeActive ? "仅本页例外 · 已开启" : "仅本页例外";
+              exceptionBtn.title = !usable
+                ? "请先进入可编辑页面"
+                : exceptionModeActive
+                  ? "当前页后续修改只作为本页例外（序列规则、字段绑定仍更新模板）；点击关闭"
+                  : "开启后当前页的后续修改只作为本页例外，不更新模板";
+            }
             if (applyBtn) {
               applyBtn.classList.remove("hidden");
-              const promotable = active && !isLabelPreview && this._hasPromotableOverrides(instance);
-              applyBtn.disabled = !promotable;
+              const hasExceptions = active && !isLabelPreview && modifiedPages.length > 0;
+              applyBtn.disabled = !hasExceptions;
               applyBtn.title = !active
                 ? "请先进入可编辑页面"
                 : isLabelPreview
                   ? "请先切换到设计模式修改模板"
-                  : !promotable
-                    ? "当前页没有可同步到模板的修改"
-                    : "把当前页的修改同步到所有未单独设置的页面";
+                  : !modifiedPages.length
+                    ? "所有页面已与模板一致，没有单页例外"
+                    : "用当前模板刷新全部页面，并清除所有单页例外";
             }
             if (selectedReset) {
               const obj = App.canvas?.getActiveObject();
@@ -11330,8 +11923,15 @@
               ...preserved,
             });
             const idx = App.canvas.getObjects().indexOf(target);
-            App.canvas.remove(target);
-            App.canvas.insertAt(newGroup, idx >= 0 ? idx : undefined, true);
+            // 替换期间锁定历史：避免“先移除旧表、再插入新表”的中间状态被当成两次模板编辑
+            const wasHistoryLocked = App.history.locked;
+            App.history.locked = true;
+            try {
+              App.canvas.remove(target);
+              App.canvas.insertAt(newGroup, idx >= 0 ? idx : undefined, true);
+            } finally {
+              App.history.locked = wasHistoryLocked;
+            }
             App.canvas.setActiveObject(newGroup);
             App.canvas.requestRenderAll();
             App.ui.updateLayerList();
@@ -12574,11 +13174,20 @@
 
           updateSerialTotalPreviewDemo: function (config) {
             const el = document.getElementById("serialTotalPreviewDemo");
-            if (!el) return;
-            const context = App.tools._getLabelSerialRenderContext();
-            const sampleIndex = context?.items?.length ? context.items[0].rowIndex : 0;
-            let sample = App.tools._formatSerialNumber(config, sampleIndex, context);
-            el.innerText = sample;
+            if (el) {
+              const context = App.tools._getLabelSerialRenderContext();
+              const sampleIndex = context?.items?.length ? context.items[0].rowIndex : 0;
+              let sample = App.tools._formatSerialNumber(config, sampleIndex, context);
+              el.innerText = sample;
+            }
+            const hint = document.getElementById("serialTotalModeHint");
+            if (hint) {
+              const isCount = (config?.totalMode || "count") !== "endValue";
+              hint.textContent = isCount
+                ? "生成页数：104/4 表示共生成 4 页"
+                : "序列末尾值：104/107 表示序号到 107";
+              hint.classList.toggle("hidden", !config?.showTotal);
+            }
           },
           _getUIProxy: function () {
             return (id) => {
@@ -14924,15 +15533,22 @@
                     console.warn("恢复冻结数据失败", e);
                   }
                 }
+                let migrated = false;
+                if (App.state.batch.pendingLegacy) {
+                  App.ui.hideLoading();
+                  const choice = await App.batch.promptLegacyMigration();
+                  migrated = await App.batch.resolveLegacyMigration(choice);
+                }
                 App.history.reset();
-                App.state.hasUnsavedChanges = !!opts.markUnsaved;
+                App.state.hasUnsavedChanges = !!opts.markUnsaved || !!migrated;
                 App.canvas.renderOnAddRemove = true;
                 App.canvas.requestRenderAll();
                 App.dataSource.cancelBindingRefresh();
                 App.ui.hideLoading();
-                Utils.toast("项目加载成功");
+                Utils.toast(migrated ? "旧版页面覆盖已迁移为模板优先模式" : "项目加载成功");
                 App.draft.beginSession(data.draftSessionId || null);
                 App.draft.resume();
+                if (migrated) App.draft.schedule();
                 resolve();
               };
               data.canvasData ? App.canvas.loadFromJSON(data.canvasData, done) : done();
@@ -15207,6 +15823,7 @@
 	            if (!App.batch.state.templateId) App.batch.state.templateId = App.batch._newId();
 	            App.batch.state.templateData = App.batch._clone(json);
 	            App.batch.state.templateRevision = Math.max(1, (App.batch.state.templateRevision || 0) + 1);
+            App.history.seedTemplateBaseline();
             App.state.label.designContent = json;
             App.state.label.mode = "preview";
             const isSingleMode = document.getElementById("fitLabelSize")?.checked;
