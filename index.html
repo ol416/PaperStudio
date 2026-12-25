@@ -806,13 +806,13 @@
               <button onclick="App.tools.addDate()" class="w-full text-left px-3 py-2 hover:bg-gray-100 flex items-center gap-2 text-gray-600 transition">
                 <i class="ph ph-calendar text-lg"></i> 时间
               </button>
-              <button onclick="App.tools.addPageNum()" class="w-full text-left px-3 py-2 hover:bg-gray-100 flex items-center gap-2 text-gray-600 transition">
+              <button onclick="App.tools.addPageNum()" title="按实际页面显示页码，可设置起始页码和格式" class="w-full text-left px-3 py-2 hover:bg-gray-100 flex items-center gap-2 text-gray-600 transition">
                 <i class="ph ph-hash text-lg"></i> 页码
               </button>
-              <button onclick="App.tools.addCopyNum()" class="w-full text-left px-3 py-2 hover:bg-gray-100 flex items-center gap-2 text-gray-600 transition">
+              <button onclick="App.tools.addCopyNum()" title="显示同一条数据的当前份数和总份数" class="w-full text-left px-3 py-2 hover:bg-gray-100 flex items-center gap-2 text-gray-600 transition">
                 <i class="ph ph-copy text-lg"></i> 份数序号
               </button>
-              <button onclick="App.tools.addSerialNumber()" class="w-full text-left px-3 py-2 hover:bg-gray-100 flex items-center gap-2 text-gray-600 transition">
+              <button onclick="App.tools.addSerialNumber()" title="按起始值、步长和重复规则生成编号" class="w-full text-left px-3 py-2 hover:bg-gray-100 flex items-center gap-2 text-gray-600 transition">
                 <i class="ph ph-list-numbers text-lg"></i> 序列号
               </button>
             </div>
@@ -1421,6 +1421,12 @@
               <canvas id="paperCanvas"></canvas>
             </div>
           </div>
+        </div>
+        <div id="serialCountQuick" class="hidden absolute bottom-24 left-1/2 -translate-x-1/2 z-20 items-center gap-2 bg-white shadow-lg rounded-full px-3 py-2 border border-slate-200" role="group" aria-label="序列号生成数量">
+          <label for="serialCountQuickInput" class="text-xs font-medium text-slate-600 whitespace-nowrap">生成数量</label>
+          <button type="button" onclick="App.ui.adjustSerialCount(-1)" class="w-6 h-6 rounded-full text-slate-600 hover:bg-slate-100 disabled:opacity-35" id="serialCountQuickMinus" aria-label="减少生成数量">−</button>
+          <input id="serialCountQuickInput" type="number" min="1" step="1" class="w-16 compact-input border rounded text-center" onchange="App.ui.setQuickSerialCount(this.valueAsNumber)" onkeydown="if (event.key === 'Enter') this.blur()" />
+          <button type="button" onclick="App.ui.adjustSerialCount(1)" class="w-6 h-6 rounded-full text-slate-600 hover:bg-slate-100" aria-label="增加生成数量">+</button>
         </div>
         <div
           id="dataNavBar"

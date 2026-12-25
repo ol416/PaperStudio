@@ -8097,6 +8097,7 @@
             }
             if (rowsLabel) rowsLabel.innerText = selectedRows ? `已选 ${selectedRows.length} 条` : "全部记录";
             if (rowsClear) rowsClear.classList.toggle("hidden", !selectedRows);
+	            App.ui.updateQuickSerialCount();
 	            App.batch.updateUI();
           },
 
@@ -12752,9 +12753,39 @@
             this.updateParagraphAlignUI();
           },
 
+          // 快捷数量仅作用于当前选中的序列号。数据源和标签模式各有自己的分页规则。
+          updateQuickSerialCount: function () {
+            const wrap = document.getElementById("serialCountQuick");
+            if (!wrap) return;
+            const act = App.canvas?.getActiveObject();
+            const visible = !!(act?.isSerialNumber && act.serialConfig && !App.state.dataSource.isActive && App.state.paperType !== "label");
+            wrap.classList.toggle("hidden", !visible);
+            wrap.classList.toggle("flex", visible);
+            if (!visible) return;
+            const count = act.serialConfig.generateCount || 1;
+            document.getElementById("serialCountQuickInput").value = count;
+            document.getElementById("serialCountQuickMinus").disabled = count <= 1;
+          },
+
+          setQuickSerialCount: function (count) {
+            const act = App.canvas.getActiveObject();
+            if (!act?.isSerialNumber || !act.serialConfig || App.state.dataSource.isActive || App.state.paperType === "label") return;
+            if (Number.isSafeInteger(count) && count >= 1) {
+              this.updateSerialConfig("generateCount", count);
+              document.getElementById("serialGenerateCount").value = count;
+            }
+            this.updateQuickSerialCount();
+          },
+
+          adjustSerialCount: function (delta) {
+            const act = App.canvas.getActiveObject();
+            if (act?.isSerialNumber && act.serialConfig) this.setQuickSerialCount(Math.max(1, (act.serialConfig.generateCount || 1) + delta));
+          },
+
           updateInspector: function () {
             const ui = this._getUIProxy();
             const act = App.canvas.getActiveObject();
+            this.updateQuickSerialCount();
             if (act) App.state.editingBackground = false;
             const hasBgImage = !!App.canvas.backgroundImage;
             if (!hasBgImage && App.state.editingBackground) App.state.editingBackground = false;
