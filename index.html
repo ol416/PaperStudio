@@ -2126,7 +2126,7 @@
                     value="10"
                     min="1"
                     class="w-full compact-input border rounded"
-                    oninput="App.ui.updateSerialConfig('generateCount', parseInt(this.value))" />
+                    onchange="App.ui.updateSerialConfig('generateCount', this.valueAsNumber)" />
                 </div>
 
                 <div class="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2.5 space-y-2">

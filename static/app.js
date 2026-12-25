@@ -1550,7 +1550,9 @@
             const json = App.canvas.toJSON(CUSTOM_PROPS);
             json.objects = (json.objects || []).filter((obj) => !obj.isGrid);
             this._assignObjectIds(json.objects);
-            return json;
+            // Fabric 的自定义属性可能仍引用画布上的配置对象。基线必须独立，
+            // 否则修改 serialConfig 会同时改掉基线，提交时无法识别规则变化。
+            return this._clone(json);
           },
 
           _sanitizeTemplateObject: function (obj) {
@@ -1788,20 +1790,20 @@
             return values.length > 0 && values.every(Boolean) && new Set(values).size === values.length;
           },
 
-          _recordKey: function (sheet, rowIndex, copyIndex) {
+          _recordKey: function (sheet, rowIndex, copyIndex, validIdentity) {
             const ds = App.state.dataSource;
             const field = ds.identityField || this.state.identity.field || "";
             const row = this._sheetRows(sheet)[rowIndex];
-            if (field && row && String(row[field] ?? "").trim() !== "" && this._validIdentityField()) {
+            if (field && row && String(row[field] ?? "").trim() !== "" && (validIdentity ?? this._validIdentityField())) {
               return `id:${field}:${String(row[field]).trim()}#copy:${copyIndex}`;
             }
             this._identityFallback = true;
             return `row:${rowIndex}#copy:${copyIndex}`;
           },
 
-          _ensureInstance: function (source, pageIndex, totalPages) {
-            const recordKey = this._recordKey(source.sheet, source.rowIndex, source.copyIndex);
-            let instance = this.state.instances.find((item) => item.recordKey === recordKey);
+          _ensureInstance: function (source, pageIndex, totalPages, instancesByKey, validIdentity) {
+            const recordKey = this._recordKey(source.sheet, source.rowIndex, source.copyIndex, validIdentity);
+            let instance = instancesByKey ? instancesByKey.get(recordKey) : this.state.instances.find((item) => item.recordKey === recordKey);
             if (!instance) {
               instance = {
                 id: this._newId(),
@@ -1819,6 +1821,7 @@
                 },
               };
               this.state.instances.push(instance);
+              if (instancesByKey) instancesByKey.set(recordKey, instance);
             }
             instance.source = this._clone(source);
             instance.pageIndex = pageIndex;
@@ -1833,6 +1836,11 @@
               field: ds.identityField || "",
             };
             const max = Math.max(1, totalPages || App.dataSource.calculateTotalPages());
+            const instancesByKey = new Map();
+            this.state.instances.forEach((instance) => {
+              if (!instancesByKey.has(instance.recordKey)) instancesByKey.set(instance.recordKey, instance);
+            });
+            const validIdentity = this._validIdentityField();
             if (ds.isActive) {
               for (let index = 0; index < max; index++) {
                 const virt = App.dataSource._virtualEnabled()
@@ -1848,6 +1856,8 @@
                   },
                   index,
                   max,
+                  instancesByKey,
+                  validIdentity,
                 );
               }
             } else {
@@ -1863,6 +1873,8 @@
                   },
                   index,
                   max,
+                  instancesByKey,
+                  validIdentity,
                 );
               }
             }
@@ -13093,6 +13105,9 @@
             const act = App.canvas.getActiveObject();
             if (!act || (!act.isSerialNumber && !act.isBarcode)) return;
             if (!act.serialConfig) return;
+            // 数量输入清空或尚未形成有效整数时保留上一次规则。
+            if (key === "generateCount" && (!Number.isSafeInteger(value) || value < 1)) return;
+            if (key === "generateCount" && act.serialConfig[key] === value) return;
             if ((key === "step" || key === "repeat") && (!Number.isFinite(value) || value < 1)) {
               value = 1;
               const input = document.getElementById(key === "step" ? "serialStep" : "serialRepeat");
