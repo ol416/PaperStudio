@@ -7060,7 +7060,7 @@
           //   {page}/{total} 为全局页号与实际总页数；
           //   {copy}/{copies} 为组内份数序号，始终从 1 开始且不受起始页码影响。
           _formatPageNum: function (pageConfig, vars) {
-            const start = pageConfig.startFrom || 1;
+            const start = Number.isSafeInteger(pageConfig.startFrom) ? pageConfig.startFrom : 1;
             return String(pageConfig.format || "")
               .replace(/\{page\}/g, (vars.page || 0) + start)
               .replace(/\{total\}/g, vars.total || 1)
@@ -10398,9 +10398,15 @@
           },
 
           addPageNum: function () {
-            const hasDataSource = App.state.dataSource.isActive || App.state.paperType === "label";
-            const cfg = App.paper.getSettings();
-            const pageObj = new fabric.IText(hasDataSource ? "第 1 页" : "第   页", {
+            const pageConfig = { format: "第 {page} 页", startFrom: 1 };
+            const virt = App.dataSource._currentVirtual();
+            const preview = App.dataSource._formatPageNum(pageConfig, {
+              page: App.state.currentDataIndex || 0,
+              total: App.dataSource.calculateTotalPages(),
+              copy: virt.copyIndex,
+              copies: virt.copies,
+            });
+            const pageObj = new fabric.IText(preview, {
               left: App.state.baseWidth / 2,
               top: App.state.baseHeight - Utils.mm2px(20),
               fontSize: Utils.pt2px(20),
@@ -10410,13 +10416,10 @@
               originY: "center",
               editable: false,
             });
-            if (hasDataSource) {
-              pageObj.isDynamicPageNum = true;
-              pageObj.pageConfig = {
-                format: "第 {page} 页",
-                startFrom: 1,
-              };
-            }
+            // 页码始终是动态对象，后续加载数据或生成序列页面时仍可自动更新。
+            pageObj.isDynamicPageNum = true;
+            pageObj.pageConfig = pageConfig;
+            pageObj.rawContent = preview;
 
             this._addToCanvas(pageObj);
             App.ui.updateInspector();
@@ -13140,7 +13143,12 @@
 
           updatePageConfig: function (key, value) {
             const act = App.canvas.getActiveObject();
-            if (!act || !act.isDynamicPageNum) return;
+            if (!act || !act.isDynamicPageNum || !act.pageConfig) return;
+            if (key === "startFrom" && (!Number.isSafeInteger(value) || value < 0)) {
+              document.getElementById("pageStartFrom").value = act.pageConfig.startFrom;
+              return;
+            }
+            if (!(App.state.paperType === "label" && App.state.label.mode === "preview")) App.batch.ensureActivePageBaseline?.();
             act.pageConfig[key] = value;
             const virt = App.dataSource._currentVirtual();
             const text = App.dataSource._formatPageNum(act.pageConfig, {
@@ -13150,7 +13158,7 @@
               copies: virt.copies,
             });
             act.rawContent = text;
-            act.set("text", text);
+            App.content.render(act);
             App.canvas.requestRenderAll();
             App.history.saveState();
           },
