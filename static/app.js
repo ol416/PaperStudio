@@ -1516,7 +1516,7 @@
           _identityFallback: false,
           _restoreInstanceId: "",
           _labelHistory: Object.create(null),
-          _exceptionMode: "",
+          _exceptionMode: new Set(),
           _legacyResolver: null,
 
           get state() {
@@ -1610,7 +1610,7 @@
             this._identityFallback = false;
             this._restoreInstanceId = "";
             this._labelHistory = Object.create(null);
-            this._exceptionMode = "";
+            this._exceptionMode = new Set();
             this._legacyResolver = null;
             const legacyModal = document.getElementById("legacyOverrideModal");
             if (legacyModal) {
@@ -1674,7 +1674,7 @@
             }
             this._restoreInstanceId = incoming.activeInstanceId || "";
             this._forceReload = true;
-            this._exceptionMode = "";
+            this._exceptionMode = new Set();
             return true;
           },
 
@@ -2209,7 +2209,6 @@
               await this._hydrateCanvas(instance);
               this._setBatchEditable();
               instance._baseline = this._canvasJson();
-              if (this._exceptionMode && this._exceptionMode !== instance.id) this._exceptionMode = "";
               this.state.activeInstanceId = instance.id;
               this.state.activePageIndex = instance.pageIndex || 0;
               App.state.currentDataIndex = this.state.activePageIndex;
@@ -2842,7 +2841,7 @@
 
           getExceptionModeActive: function () {
             if (App.state.paperType === "label" && App.state.label.mode === "preview") return false;
-            return !!this.state.activeInstanceId && this._exceptionMode === this.state.activeInstanceId;
+            return !!this.state.activeInstanceId && this._exceptionMode.has(this.state.activeInstanceId);
           },
 
           toggleExceptionMode: function () {
@@ -2852,7 +2851,8 @@
             const instance = this.state.instances.find((item) => item.id === this.state.activeInstanceId);
             if (!instance) return Utils.toast("请先进入可编辑页面", "info");
             const turningOn = !this.getExceptionModeActive();
-            this._exceptionMode = turningOn ? instance.id : "";
+            if (turningOn) this._exceptionMode.add(instance.id);
+            else this._exceptionMode.delete(instance.id);
             this.updateUI();
             Utils.toast(
               turningOn
@@ -3531,7 +3531,7 @@
             if (!instance) return;
             instance.overrides = this._emptyOverrides();
             instance._baseline = null;
-            this._exceptionMode = "";
+            this._exceptionMode.delete(instance.id);
             this._forceReload = true;
             await App.dataSource.renderPage(this.state.activePageIndex || 0);
             App.history.saveTemplateState?.();
@@ -3549,7 +3549,7 @@
             instance.overrides = this._emptyOverrides();
             instance._baseline = null;
             if (wasActive) {
-              this._exceptionMode = "";
+              this._exceptionMode.delete(instance.id);
               this._forceReload = true;
               await App.dataSource.renderPage(this.state.activePageIndex || 0);
             }
@@ -3588,7 +3588,7 @@
               instance.overrides = this._emptyOverrides();
               instance._baseline = null;
             });
-            this._exceptionMode = "";
+            this._exceptionMode.clear();
             this._forceReload = true;
             await App.dataSource.renderPage(this.state.activePageIndex || 0);
             App.history.saveTemplateState?.();
@@ -3636,7 +3636,7 @@
               instance.overrides = this._emptyOverrides();
               instance._baseline = null;
             });
-            this._exceptionMode = "";
+            this._exceptionMode.clear();
             this._forceReload = true;
             await App.dataSource.renderPage(this.state.activePageIndex || 0);
             App.history.saveTemplateState?.();
@@ -3720,7 +3720,7 @@
               instance._baseline = null;
             });
             this.state.pendingLegacy = null;
-            this._exceptionMode = "";
+            this._exceptionMode.clear();
             this._forceReload = true;
             try {
               await App.dataSource.renderPage(this.state.activePageIndex || App.state.currentDataIndex || 0);
