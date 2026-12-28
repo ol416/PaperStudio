@@ -1562,6 +1562,12 @@
           _labelHistory: Object.create(null),
           _exceptionMode: new Set(),
           _legacyResolver: null,
+          // 仅在数据源、页数与实例数组均未变化时复用上次的实例协调结果；状态对象重建时清空。
+          _reconcileCache: null,
+          // 覆盖统计缓存：实例覆盖对象被替换或原地修改时递增版本，避免每次刷新 UI 都扫描全部实例。
+          _overrideRevision: 0,
+          _modifiedCache: null,
+          _trackedOverrides: new WeakSet(),
 
           get state() {
             return App.state.batch;
@@ -1659,6 +1665,7 @@
             this._forceReload = false;
             this._identityFallback = false;
             this._restoreInstanceId = "";
+            this._reconcileCache = null;
             this._labelHistory = Object.create(null);
             this._exceptionMode = new Set();
             this._legacyResolver = null;
@@ -1676,6 +1683,7 @@
 
           loadState: function (batchData) {
             if (!batchData || !batchData.templateData) return false;
+            this._reconcileCache = null;
             const incoming = this._clone(batchData);
             incoming.templateData = this._sanitizeTemplateData(incoming.templateData);
             const isLegacy = !(Number(incoming.formatVersion) >= 2);
@@ -1719,6 +1727,8 @@
                   }
                 : null,
             };
+            (instances || []).forEach((instance) => this._trackOverrides(instance));
+            this._touchOverrides();
             if (App.state.batch.identity.field) {
               App.state.dataSource.identityField = App.state.batch.identity.field;
             }
@@ -1872,11 +1882,42 @@
               };
               this.state.instances.push(instance);
               if (instancesByKey) instancesByKey.set(recordKey, instance);
+              this._trackOverrides(instance);
             }
-            instance.source = this._clone(source);
+            const previousSource = instance.source || {};
+            if (
+              previousSource.sheet !== source.sheet ||
+              previousSource.rowIndex !== source.rowIndex ||
+              previousSource.copyIndex !== source.copyIndex ||
+              previousSource.copies !== source.copies ||
+              previousSource.itemIndex !== source.itemIndex
+            ) {
+              instance.source = this._clone(source);
+            }
             instance.pageIndex = pageIndex;
             instance.totalPages = totalPages;
             return instance;
+          },
+
+          _canReuseReconcileCache: function (totalPages) {
+            const cache = this._reconcileCache;
+            const ds = App.state.dataSource;
+            if (!cache || !ds.isActive) return false;
+            const paperType = App.state.paperType;
+            const defaultCopies = paperType === "label" ? Math.max(1, App.paper.getSettings().labelQuantity || 1) : 1;
+            return (
+              cache.totalPages === totalPages &&
+              cache.instances === this.state.instances &&
+              cache.instancesLength === this.state.instances.length &&
+              cache.currentSheet === ds.currentSheet &&
+              cache.workbook === ds.workbook &&
+              cache.data === ds.data &&
+              cache.copyField === (ds.copyField || "") &&
+              cache.identityField === (ds.identityField || "") &&
+              cache.virtualEnabled === App.dataSource._virtualEnabled() &&
+              cache.defaultCopies === defaultCopies &&
+              cache.paperType === paperType
+            );
           },
 
           reconcileInstances: function (totalPages) {
@@ -1886,6 +1927,8 @@
               field: ds.identityField || "",
             };
             const max = Math.max(1, totalPages || App.dataSource.calculateTotalPages());
+            if (this._canReuseReconcileCache(max)) return this._reconcileCache.result;
+            this._reconcileCache = null;
             const instancesByKey = new Map();
             this.state.instances.forEach((instance) => {
               if (!instancesByKey.has(instance.recordKey)) instancesByKey.set(instance.recordKey, instance);
@@ -1928,7 +1971,25 @@
                 );
               }
             }
-            return this.state.instances.filter((instance) => instance.source?.itemIndex < max);
+            const activeInstances = this.state.instances.filter((instance) => instance.source?.itemIndex < max);
+            if (ds.isActive) {
+              const paperType = App.state.paperType;
+              this._reconcileCache = {
+                totalPages: max,
+                instances: this.state.instances,
+                instancesLength: this.state.instances.length,
+                currentSheet: ds.currentSheet,
+                workbook: ds.workbook,
+                data: ds.data,
+                copyField: ds.copyField || "",
+                identityField: ds.identityField || "",
+                virtualEnabled: App.dataSource._virtualEnabled(),
+                defaultCopies: paperType === "label" ? Math.max(1, App.paper.getSettings().labelQuantity || 1) : 1,
+                paperType,
+                result: activeInstances,
+              };
+            }
+            return activeInstances;
           },
 
           instanceForPage: function (pageIndex) {
@@ -1936,6 +1997,8 @@
           },
 
           instanceForLabel: function (rowIndex, copyIndex, physicalPage, physicalTotal) {
+            this._reconcileCache = null;
+            this._touchOverrides();
             const ds = App.state.dataSource;
             const sheet = ds.currentSheet || "";
             const recordKey = this._recordKey(sheet, rowIndex, copyIndex);
@@ -1958,6 +2021,7 @@
               };
               this.state.instances.push(instance);
             }
+            this._trackOverrides(instance);
             instance.pageIndex = physicalPage || 0;
             instance.totalPages = physicalTotal || 1;
             return instance;
@@ -2540,12 +2604,44 @@
             return overrides;
           },
 
+          // 覆盖检查位于每次切页的 UI 刷新路径上；只判断是否有关键，避免为每个实例反复分配 Object.keys 数组。
+          _touchOverrides: function () {
+            this._overrideRevision++;
+            this._modifiedCache = null;
+          },
+
+          // 实例覆盖通过访问器赋值时自动失效缓存；内部原地修改的位置会显式调用 _touchOverrides。
+          _trackOverrides: function (instance) {
+            if (!instance || this._trackedOverrides.has(instance)) return;
+            let current = instance.overrides;
+            Object.defineProperty(instance, "overrides", {
+              enumerable: true,
+              configurable: true,
+              get() {
+                return current;
+              },
+              set(value) {
+                current = value;
+                App.batch._touchOverrides();
+              },
+            });
+            this._trackedOverrides.add(instance);
+          },
+
+          _hasAnyKeys: function (value) {
+            if (!value || typeof value !== "object") return false;
+            for (const key in value) {
+              if (Object.prototype.hasOwnProperty.call(value, key)) return true;
+            }
+            return false;
+          },
+
           _hasOverrides: function (instance) {
             const overrides = instance?.overrides || {};
             return !!(
-              Object.keys(overrides.props || {}).length ||
-              Object.keys(overrides.content || {}).length ||
-              Object.keys(overrides.binding || {}).length ||
+              this._hasAnyKeys(overrides.props) ||
+              this._hasAnyKeys(overrides.content) ||
+              this._hasAnyKeys(overrides.binding) ||
               (overrides.added || []).length ||
               (overrides.removedIds || []).length ||
               (overrides.order || []).length
@@ -2555,9 +2651,9 @@
           _modifiedSummary: function (instance) {
             const overrides = instance?.overrides || {};
             const tags = [];
-            if (Object.keys(overrides.props || {}).length) tags.push("样式/位置");
-            if (Object.keys(overrides.content || {}).length) tags.push("文本内容");
-            if (Object.keys(overrides.binding || {}).length) tags.push("字段绑定");
+            if (this._hasAnyKeys(overrides.props)) tags.push("样式/位置");
+            if (this._hasAnyKeys(overrides.content)) tags.push("文本内容");
+            if (this._hasAnyKeys(overrides.binding)) tags.push("字段绑定");
             const addedCount = (overrides.added || []).length;
             const removedCount = (overrides.removedIds || []).length;
             if (addedCount) tags.push(`新增 ${addedCount} 个对象`);
@@ -2570,8 +2666,19 @@
           getModifiedInstances: function (totalPages) {
             if (App.state.paperType === "label" && App.state.label.mode === "preview") return [];
             const max = Math.max(1, totalPages || App.dataSource.calculateTotalPages());
+            const instances = this.state.instances || [];
+            const cached = this._modifiedCache;
+            if (
+              cached &&
+              cached.revision === this._overrideRevision &&
+              cached.instances === instances &&
+              cached.instancesLength === instances.length &&
+              cached.max === max
+            ) {
+              return cached.result.slice();
+            }
             const result = [];
-            (this.state.instances || []).forEach((instance) => {
+            instances.forEach((instance) => {
               const summary = this._modifiedSummary(instance);
               if (!summary.modified) return;
               const index = Number.isInteger(instance.source?.itemIndex) ? instance.source.itemIndex : instance.pageIndex;
@@ -2583,7 +2690,15 @@
                 tags: summary.tags,
               });
             });
-            return result.sort((a, b) => a.pageIndex - b.pageIndex);
+            result.sort((a, b) => a.pageIndex - b.pageIndex);
+            this._modifiedCache = {
+              revision: this._overrideRevision,
+              instances,
+              instancesLength: instances.length,
+              max,
+              result,
+            };
+            return result.slice();
           },
 
           _formatModifiedPageNumbers: function (modifiedPages, maxVisible = 4) {
@@ -3081,6 +3196,7 @@
           },
 
           _clearActiveOverridesForAppliedEdit: function (instance, applied) {
+            this._touchOverrides();
             if (!instance || !applied || !instance.overrides) return;
             const ov = instance.overrides;
             ov.props ||= {};
@@ -3499,6 +3615,7 @@
 	          // 标签预览里的序列规则属于模板级设置：修改的是整条序列，不应固化成当前标签的一段文字。
           // 写回模板并同步设计态内容，同时清理旧逻辑留在实例上的序列文字覆盖，让全部标签按新规则重排。
           updateLabelSerialRule: function (templateId, config) {
+            this._touchOverrides();
             if (!templateId || !config) return null;
             const rule = this._clone(config);
             const updateObjects = (objects) => {
@@ -3549,6 +3666,7 @@
           },
 
           assignAddedLabelObject: function (obj) {
+            this._touchOverrides();
 	            if (this._rendering || !obj || App.state.paperType !== "label" || App.state.label.mode !== "preview") return;
 	            if (obj.batchInstanceId || obj.isGrid) return;
 	            const cfg = App.paper.getSettings();
@@ -3585,6 +3703,7 @@
 	          },
 
           markLabelRemoval: function (obj) {
+            this._touchOverrides();
 	            if (this._rendering) return;
             if (!obj?.batchInstanceId) return;
             const instance = this.state.instances.find((item) => item.id === obj.batchInstanceId);
@@ -3679,6 +3798,7 @@
           },
 
           clearSelectedContentOverride: async function () {
+            this._touchOverrides();
             const obj = App.canvas.getActiveObject();
             if (!obj) return;
             const instanceId = obj.batchInstanceId || this.state.activeInstanceId;
@@ -7266,18 +7386,33 @@
             return this.openFile();
           },
 
+          // 只读取工作表首行作为字段名；旧实现会先把整张表转换为二维数组再丢弃其余行。
+          _readSheetHeader: function (worksheet) {
+            if (!worksheet || !worksheet["!ref"]) return null;
+            try {
+              const range = XLSX.utils.decode_range(worksheet["!ref"]);
+              if (range.e.r < range.s.r || range.e.c < range.s.c) return null;
+              const headerRows = XLSX.utils.sheet_to_json(worksheet, {
+                header: 1,
+                range: { s: { r: range.s.r, c: range.s.c }, e: { r: range.s.r, c: range.e.c } },
+              });
+              const header = Array.isArray(headerRows[0]) ? headerRows[0] : [];
+              return header.map((h) => String(h || "").trim());
+            } catch (error) {
+              return null;
+            }
+          },
+
           processCurrentSheet: function (skipRender = false) {
             const s = App.state.dataSource;
             if (!s.isActive || !s.workbook) return;
             s.printRows = null;
             const worksheet = s.workbook.Sheets[s.currentSheet];
-            const jsonHeader = XLSX.utils.sheet_to_json(worksheet, {
-              header: 1,
-            });
+            const headers = this._readSheetHeader(worksheet);
             s.data = [];
             s.headers = [];
-            if (jsonHeader.length > 0) {
-              s.headers = jsonHeader[0].map((h) => String(h || "").trim());
+            if (headers !== null) {
+              s.headers = headers;
               s.data = XLSX.utils.sheet_to_json(worksheet, {
                 raw: false,
                 dateNF: "yyyy-mm-dd",
@@ -7309,13 +7444,11 @@
             this._invalidateVirtual();
             if (s.isActive && s.workbook) {
               const worksheet = s.workbook.Sheets[sheetName];
-              const jsonHeader = XLSX.utils.sheet_to_json(worksheet, {
-                header: 1,
-              });
+              const headers = this._readSheetHeader(worksheet);
               s.data = [];
               s.headers = [];
-              if (jsonHeader.length > 0) {
-                s.headers = jsonHeader[0].map((h) => String(h || "").trim());
+              if (headers !== null) {
+                s.headers = headers;
                 s.data = XLSX.utils.sheet_to_json(worksheet, {
                   raw: false,
                   dateNF: "yyyy-mm-dd",
@@ -8151,6 +8284,11 @@
 	            // 虚拟页展开：同一数据行的 N 份共用行数据，仅份数序号不同
             const virt = this._virtualEnabled() ? this._resolveVirtual(pageIndex) : { rowIndex: pageIndex, copyIndex: 0, copies: 1 };
             const rowIndex = virt.rowIndex;
+            // processCurrentSheet 已生成当前表的行对象；直接复用，避免 renderPage 再整表转换一次。
+            if (s.isActive && s.currentSheet && Array.isArray(s.data)) {
+              if (!this._sheetCache) this._sheetCache = {};
+              this._sheetCache[s.currentSheet] = s.data;
+            }
             if (!this._sheetCache) this._sheetCache = {};
             if (s.isActive && s.workbook) {
               const objs = App.canvas.getObjects();
@@ -12465,6 +12603,24 @@
 
           errorIconPath: "./static/barcode-error.svg",
 
+          // 记录已经实际生成到 Fabric 对象上的配置；序列化不会带上该 WeakMap，重新 loadFromJSON 后必然重新渲染。
+          _renderedSignatures: new WeakMap(),
+          configSignature: function (config) {
+            try {
+              return JSON.stringify(config);
+            } catch (error) {
+              return "";
+            }
+          },
+          isRenderedConfig: function (obj, config) {
+            if (!obj) return false;
+            const signature = this.configSignature(config);
+            return this._renderedSignatures.get(obj) === signature && this.configSignature(obj.barcodeConfig) === signature;
+          },
+          markRenderedConfig: function (obj, config) {
+            if (obj) this._renderedSignatures.set(obj, this.configSignature(config));
+          },
+
           is2DType: function (type) {
             return ["qrcode", "microqrcode", "datamatrix", "gs1datamatrix", "azteccode", "maxicode", "pdf417", "micropdf417", "hanxin", "dotcode", "gridmatrix"].includes(type);
           },
@@ -12530,6 +12686,7 @@
                   const center = App.tools._getCenter();
                   errObj.set({ left: center.left, top: center.top });
                 }
+                this.markRenderedConfig(errObj, config);
                 resolve(errObj);
               });
             });
@@ -12589,6 +12746,7 @@
                 }
 
                 Object.assign(loadedObj, commonProps);
+                this.markRenderedConfig(loadedObj, config);
                 resolve(loadedObj);
               });
             });
@@ -16678,8 +16836,11 @@
               const finalString = this.compute(obj);
               if (obj.isBarcode) {
                 const newConfig = { ...obj.barcodeConfig, text: finalString };
-                const newObj = await App.barcode.createOrUpdate(obj, newConfig);
-                App.ui._replaceObject(obj, newObj);
+                // 批量切页时 _hydrateCanvas 已按当前行重绘；同配置的二次内容刷新直接复用，配置变化或重新载入对象后仍会重绘。
+                if (!App.barcode.isRenderedConfig(obj, newConfig)) {
+                  const newObj = await App.barcode.createOrUpdate(obj, newConfig);
+                  App.ui._replaceObject(obj, newObj);
+                }
               } else if (["i-text", "textbox", "text"].includes(obj.type)) {
                 if (obj.text !== finalString) {
                   obj.set("text", finalString);
