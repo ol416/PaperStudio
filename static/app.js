@@ -1245,24 +1245,7 @@
 
           // 选中对象后，属性面板会把缺省的 prefixRaw/suffixRaw 规范化为空字符串；这类无语义变化不应多占一步撤销。
           _snapshotComparable: function (snapshot) {
-            if (typeof snapshot !== "string") return JSON.stringify(snapshot);
-            try {
-              const value = JSON.parse(snapshot);
-              const normalize = (node) => {
-                if (!node || typeof node !== "object") return;
-                if (Array.isArray(node)) {
-                  node.forEach(normalize);
-                  return;
-                }
-                if (node.prefixRaw === "") delete node.prefixRaw;
-                if (node.suffixRaw === "") delete node.suffixRaw;
-                Object.keys(node).forEach((key) => normalize(node[key]));
-              };
-              normalize(value);
-              return JSON.stringify(value);
-            } catch (error) {
-              return snapshot;
-            }
+            return PaperStudioPure.normalizeSnapshotForCompare(snapshot);
           },
 
           _pushSnapshot: function (snapshot) {
@@ -2156,44 +2139,13 @@
 
           resolveInstance: function (instance, serialContext) {
             this.ensureTemplate();
-            const base = this._clone(this.state.templateData);
+            const template = this.state.templateData;
+            const base = this._clone(template);
             const overrides = instance.overrides || {};
-            const byId = new Map((base.objects || []).map((obj) => [obj.id, obj]));
-            const removed = new Set(overrides.removedIds || []);
-            let objects = (base.objects || []).filter((obj) => !removed.has(obj.id));
-            // 防御旧工程里已将新增对象写进模板、同时又保留 added 覆盖的情况
-            const existingIds = new Set(objects.map((obj) => obj.id));
-            (overrides.added || []).forEach((obj) => {
-              if (!obj?.id || removed.has(obj.id) || existingIds.has(obj.id)) return;
-              existingIds.add(obj.id);
-              objects.push(this._clone(obj));
-            });
-            const order = overrides.order || [];
-            if (order.length) {
-              const ordered = [];
-              const orderedIds = new Set();
-              order.forEach((id) => {
-                if (orderedIds.has(id)) return;
-                const obj = objects.find((item) => item.id === id);
-                if (obj) {
-                  ordered.push(obj);
-                  orderedIds.add(id);
-                }
-              });
-              objects.forEach((obj) => {
-                if (!orderedIds.has(obj.id)) {
-                  ordered.push(obj);
-                  orderedIds.add(obj.id);
-                }
-              });
-              objects = ordered;
-            }
+            // 纯函数负责独立克隆模板基础层、合并样式/绑定、增删和顺序；模板原对象保持不变。
+            const objects = PaperStudioPure.mergeInstanceObjects(template.objects || [], overrides);
 
             objects.forEach((obj) => {
-              if (overrides.props?.[obj.id]) this._deepMerge(obj, overrides.props[obj.id]);
-              if (overrides.binding?.[obj.id]) {
-                obj.dataBinding = this._deepMerge(obj.dataBinding || {}, overrides.binding[obj.id]);
-              }
               const contentOverride = overrides.content?.[obj.id];
               if (obj.isTable) {
                 this._resolveTable(obj, instance, contentOverride);
@@ -2629,11 +2581,7 @@
           },
 
           _hasAnyKeys: function (value) {
-            if (!value || typeof value !== "object") return false;
-            for (const key in value) {
-              if (Object.prototype.hasOwnProperty.call(value, key)) return true;
-            }
-            return false;
+            return PaperStudioPure.hasAnyOwnKeys(value);
           },
 
           _hasOverrides: function (instance) {
@@ -7517,33 +7465,23 @@
             if (this._virtualMap && this._vmSig === sig) return this._virtualMap;
 
             this._vmSig = sig;
-            this._vmTruncated = false;
-            this._vmRowTruncated = false;
-            this._vmFallbackRows = 0;
-            const map = [];
-            if (field && s.isActive && s.data && s.data.length > 0) {
-              for (let r = 0; r < s.data.length; r++) {
-                const copies = this._rowCopies(s.data[r], field, defCopies);
-                for (let c = 0; c < copies; c++) {
-                  if (map.length >= this.maxTotalCopies) {
-                    this._vmTruncated = true;
-                    break;
-                  }
-                  map.push({ rowIndex: r, copyIndex: c, copies: copies });
-                }
-                if (this._vmTruncated) break;
-              }
-            }
-            this._virtualMap = map;
-            return map;
+            const result = PaperStudioPure.buildVirtualPageMap({
+              rows: s.isActive && Array.isArray(s.data) ? s.data : [],
+              field,
+              defaultCopies: defCopies,
+              maxRowCopies: this.maxRowCopies,
+              maxTotalCopies: this.maxTotalCopies,
+            });
+            this._vmTruncated = result.truncated;
+            this._vmRowTruncated = result.rowTruncated;
+            this._vmFallbackRows = result.fallbackRows;
+            this._virtualMap = result.map;
+            return result.map;
           },
 
           // 虚拟页号 -> { rowIndex(数据行), copyIndex(第几份,0基), copies(本行总份数) }
           _resolveVirtual: function (virtualIndex) {
-            const map = this._rebuildVirtualMap();
-            if (!map || map.length === 0) return { rowIndex: Math.max(0, virtualIndex || 0), copyIndex: 0, copies: 1 };
-            const i = Math.max(0, Math.min(virtualIndex || 0, map.length - 1));
-            return map[i];
+            return PaperStudioPure.resolveVirtualPage(this._rebuildVirtualMap(), virtualIndex);
           },
 
           _virtualTotal: function () {
@@ -9987,8 +9925,9 @@
             const labelText = `${isDesign ? "标签设计" : fitLabel && type === "label" ? "单张标签" : sizeKey} (${w} x ${h} mm)`;
             if (el("canvasSizeLabel")) el("canvasSizeLabel").innerText = labelText;
             App.state.currentPaper = { w, h };
-            App.state.baseWidth = w * CONFIG.MM_TO_PX;
-            App.state.baseHeight = h * CONFIG.MM_TO_PX;
+            const baseSize = PaperStudioPure.computePaperPixelSize(w, h, CONFIG.MM_TO_PX);
+            App.state.baseWidth = baseSize.width;
+            App.state.baseHeight = baseSize.height;
             App.zoom.autoFit();
             if (type === "label" && App.state.label.mode === "preview") {
               App.label.renderPreview();
@@ -16046,7 +15985,8 @@
             const scale = parseFloat(document.getElementById("pngScale")?.value) || 1;
             const el = document.getElementById("pngSizeHint");
             if (el) {
-              el.innerText = `${Math.round(App.state.baseWidth * scale)} × ${Math.round(App.state.baseHeight * scale)} px`;
+              const size = PaperStudioPure.computeScaledPixelSize(App.state.baseWidth, App.state.baseHeight, scale);
+              el.innerText = `${size.width} × ${size.height} px`;
             }
           },
 
@@ -16252,50 +16192,17 @@
             } catch (error) {
               throw new Error("项目数据无法解析或包含无效内容");
             }
-            const optionalObjects = [
-              ["settings", "项目设置"],
-              ["dataSource", "数据源信息"],
-              ["frozenData", "冻结数据"],
-              ["previewData", "当前页预览"],
-              ["batch", "批量页面"],
-            ];
-            optionalObjects.forEach(([key, label]) => {
-              const value = work[key];
-              if (value !== undefined && value !== null && (typeof value !== "object" || Array.isArray(value))) {
-                throw new Error(label + "格式无效");
-              }
-            });
-            if (work.batch && work.batch.templateData !== undefined && work.batch.templateData !== null) {
-              const template = work.batch.templateData;
-              if (typeof template !== "object" || Array.isArray(template) || !Array.isArray(template.objects)) {
-                throw new Error("批量页面模板格式无效");
-              }
-            }
-            const validateObjectList = (objects, label) => {
-              objects.forEach((obj, index) => {
-                if (!obj || typeof obj !== "object" || Array.isArray(obj) || typeof obj.type !== "string" || !obj.type) {
-                  throw new Error(label + "第 " + (index + 1) + " 个对象缺少类型，无法恢复");
-                }
-              });
-            };
+            const structureError = PaperStudioPure.getProjectLoadError(work);
+            if (structureError) throw new Error(structureError);
             if (work.canvasData !== undefined && work.canvasData !== null) {
-              if (typeof work.canvasData !== "object" || Array.isArray(work.canvasData) || !Array.isArray(work.canvasData.objects)) {
-                throw new Error("画布缺少有效的对象列表");
-              }
-              validateObjectList(work.canvasData.objects, "画布");
               this._fillImagePlaceholders(work.canvasData.objects);
               await this._preflightCanvasData(work.canvasData, options);
             }
             if (work.batch?.templateData?.objects) {
-              validateObjectList(work.batch.templateData.objects, "批量模板");
               this._fillImagePlaceholders(work.batch.templateData.objects);
               await this._preflightCanvasData({ objects: work.batch.templateData.objects }, options);
             }
             if (work.previewData !== undefined && work.previewData !== null) {
-              if (typeof work.previewData !== "object" || Array.isArray(work.previewData) || !Array.isArray(work.previewData.objects)) {
-                throw new Error("当前页预览缺少有效的对象列表");
-              }
-              validateObjectList(work.previewData.objects, "当前页预览");
               this._fillImagePlaceholders(work.previewData.objects);
               await this._preflightCanvasData(work.previewData, { skipFontValidation: true });
             }

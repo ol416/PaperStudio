@@ -17,12 +17,13 @@ node_modules/、.npm-cache/、tests/.artifacts/ 已在 .gitignore 中忽略。�
 ## 执行命令
 
     # 修改 JavaScript 后先做语法检查
+    node --check static/pure-logic.js
     node --check static/app.js
 
-    # 项目检查：JavaScript 语法、模板清单/资源与 templates/*.paper 基础结构
+    # 项目检查：两处语法、模板清单/资源与 templates/*.paper 基础结构
     npm run check
 
-    # 纯逻辑：Node VM 加载 static/app.js 的 App/Utils，不启动浏览器
+    # 纯逻辑：Node VM 加载 static/app.js 的 App/Utils，并直接测试 static/pure-logic.js；不启动浏览器
     npm run test:unit
 
     # 核心流程：保存加载、撤销重做、CSV/批量实例隔离
@@ -39,19 +40,28 @@ node_modules/、.npm-cache/、tests/.artifacts/ 已在 .gitignore 中忽略。�
     npm run test:browser
     npm test
 
+    # 性能：固定种子的 100/1000/10000 行浏览器基准（写 tests/.artifacts/performance/latest.json）
+    npm run test:performance
+    # 定位热点时输出函数级累计耗时（会放大耗时，仅用于定位；测量口径与前后对比见 tests/performance/README.md）
+    node tests/performance/run.js --profile --sizes 10000 --repeats 2 --warmups 1
+
 失败时 Node 会给出测试名、断言行号与期望/实际值。可单独运行某个用例：
 
     node --test --test-isolation=none --test-name-pattern "草稿写入失败" tests/browser/recovery.test.js
 
 脚本显式使用 --test-isolation=none，避免测试运行器再派生子 Node 进程；每个浏览器用例的可隔离性来自独立的 Playwright BrowserContext，不是共享页面或共享 IndexedDB。
 
-当前在 Chrome 159 + Windows 实测：`npm test` 共 47 项全部通过（25 项单元，其中 12 项为项目检查；22 项浏览器回归；约 28 秒），`npm run check` 通过。在禁止派生浏览器的受限沙箱中，不启动浏览器的 `npm run check` 与 `npm run test:unit` 仍可独立运行。
+当前在 Chrome 159 + Windows 实测：`npm test` 共 60 项全部通过（35 项单元：13 项原有纯逻辑 + 12 项项目检查 + 10 项 `static/pure-logic.js` 单测；25 项浏览器回归：22 项 P1 + 3 项性能优化不变量；约 29 秒），`npm run check` 通过。在禁止派生浏览器的受限沙箱中，不启动浏览器的 `npm run check` 与 `npm run test:unit` 仍可独立运行。
 
 ## 目录
 
 | 路径 | 用途 |
 | --- | --- |
-| scripts/check-project.js | 只读开发检查：`static/app.js` 语法、模板清单 id/name/thumbnail/可选 url、资源存在性与相对路径、`templates/*.paper` 的 JSON/对象/batch/previewData 基础结构；不重写模板。 |
+| static/pure-logic.js | 浏览器与 Node 共用的无依赖纯逻辑：`buildVirtualPageMap`/`resolveVirtualPage`、`mergeInstanceObjects`、`getProjectLoadError`/`collectProjectStructureIssues`、`computePaperPixelSize`/`computeScaledPixelSize`、`normalizeSnapshotForCompare` 等；不读 DOM/App、不修改输入。 |
+| scripts/check-project.js | 只读开发检查：`static/app.js` 语法、模板清单 id/name/thumbnail/可选 url、资源存在性与相对路径、`templates/*.paper` 的 JSON/对象/batch/previewData 基础结构；结构规则委托 `static/pure-logic.js`；不重写模板。 |
+| tests/unit/pure-logic.test.js | 直接 `require` 共享纯逻辑，覆盖每个提取函数的正常/空/边界/旧格式兼容/不修改输入；实例覆盖和条码相关浏览器不变量另有测试。 |
+| tests/browser/performance-invariants.test.js | 覆盖统计缓存的新增/清除失效与模板隔离；绑定条码同配置去重及换行/配置/重载后重绘；实例协调缓存随数据重载、身份字段、虚拟份数与 reset 失效重建。 |
+| tests/performance/run.js、tests/performance/README.md | 固定种子浏览器性能基线入口与可选剖析；README 记录环境、口径、优化前后数据、实测瓶颈和缓存失效条件。 |
 | tests/unit/project-check.test.js | 检查脚本的 node:test 覆盖：正常清单与空白纸模板、重复 id、缺失 id/name、缺失缩略图/.paper、JSON 损坏、合法旧项目、非法路径、语法错误、结构异常与 CLI 返回码。 |
 | tests/unit/core-logic.test.js | 用 VM 加载真实的 static/app.js 纯逻辑：单位换算、数据集校验/工作簿、实例解析、共享内容作用域、份数展开。 |
 | tests/unit/draft-data-recovery.test.js | 草稿写入失败/读取失败、恢复后落盘，以及缺失本地数据集的同步状态保留（不启动浏览器）。 |
@@ -114,4 +124,6 @@ node_modules/、.npm-cache/、tests/.artifacts/ 已在 .gitignore 中忽略。�
 - 自动比较覆盖布局所依赖的页面尺寸、页数、文本关键字、覆盖颜色、关键几何与导出前后状态。已有画布截图与 PNG 的直接像素检查，使用归一化尺寸、抗锯齿容差和错误背景负对照；它不替代跨操作系统/浏览器的像素基线，也未对 PDF 栅格化、SVG 在其他渲染器中的结果做逐像素比较。PDF 内的中文换行与抗锯齿可能有正常渲染差异，jsPDF/svg2pdf 对混合模式、滤镜、CSS 字体的表达有限。
 - 原生打印对话框和真实打印机分页由浏览器/驱动决定，自动化只验证生成的打印文档。需要人工在 Chrome 中打印预览确认物理分页。
 - 常规核对步骤：npm run serve，在隔离浏览器配置中打开 http://127.0.0.1:8000/，插入中文/英文文字、旋转半透明图形、图片、条码和表格，加载数据后切页；分别保存项目、重开、打印预览、导出 PDF/PNG/SVG，对照页面预览及 tests/.artifacts/output/ 的产物。
+- 性能测试为合成数据端到端基准，绝对值随机器/浏览器/负载变化；不设置严格耗时阈值，重点看同一环境的前后中位数趋势。`performance.memory` 受 GC 影响只作记录；导出基准不写磁盘且不启用打印历史冻结采集。
+- `static/pure-logic.js` 必须在 `static/app.js` 之前加载（`index.html` 已固定顺序）；Node VM 单元测试通过 `tests/helpers/app-vm.js` 同步加载两份脚本。纯逻辑函数的输入约定（含原始模板/覆盖对象）保持只读。
 - 在受限沙箱中如果 Chromium 启动报 spawn EPERM 或 mojo 平台通道拒绝访问，原因是宿主禁止派生子进程/浏览器，不是应用断言失败；`npm run check`、`npm run test:unit` 不启动浏览器也不派生子进程，可直接运行；完整 `npm test` 请在普通本机终端或允许启动无头浏览器的环境执行。

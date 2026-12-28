@@ -4,14 +4,16 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const pureLogic = require("../static/pure-logic.js");
 
 const PROJECT_ROOT = path.resolve(__dirname, "..");
 const MANIFEST_REL = "templates/templates.json";
 const TEMPLATE_PREFIX = "./templates/";
 const APP_JS_REL = "static/app.js";
+const { isPlainObject } = pureLogic;
 
-function isPlainObject(value) {
-  return !!value && typeof value === "object" && !Array.isArray(value);
+function toPosix(relativePath) {
+  return relativePath.split(path.sep).join("/");
 }
 
 // 模板清单和 .paper 中的路径统一使用正斜杠，便于跨平台静态托管。
@@ -113,126 +115,13 @@ function checkManifest(rootDir, fsImpl = fs) {
   return issues;
 }
 
-function checkObjectList(objects, label, issues) {
-  objects.forEach((obj, index) => {
-    const at = `${label}第 ${index + 1} 个对象`;
-    if (!isPlainObject(obj)) {
-      issues.push(`${at}: 不是有效对象`);
-      return;
-    }
-    if (typeof obj.type !== "string" || !obj.type.trim()) {
-      issues.push(`${at}: 缺少有效的 type`);
-    }
-    if (obj.objects !== undefined) {
-      if (!Array.isArray(obj.objects)) {
-        issues.push(`${at}: 子对象列表 objects 应为数组`);
-      } else {
-        checkObjectList(obj.objects, `${at}的子对象`, issues);
-      }
-    }
-  });
-}
-
-function checkOverrides(overrides, label, issues) {
-  if (!isPlainObject(overrides)) {
-    issues.push(`${label}: 应为对象`);
-    return;
-  }
-  for (const key of ["props", "content", "binding"]) {
-    const value = overrides[key];
-    if (value !== undefined && value !== null && !isPlainObject(value)) {
-      issues.push(`${label}.${key} 应为对象`);
-    }
-  }
-  for (const key of ["removedIds", "order"]) {
-    const value = overrides[key];
-    if (value !== undefined && value !== null && !Array.isArray(value)) {
-      issues.push(`${label}.${key} 应为数组`);
-    }
-  }
-  if (overrides.added !== undefined && overrides.added !== null) {
-    if (!Array.isArray(overrides.added)) {
-      issues.push(`${label}.added 应为数组`);
-    } else {
-      checkObjectList(overrides.added, `${label}.added `, issues);
-    }
-  }
-}
-
-function checkBatch(batch, label, issues) {
-  if (batch.formatVersion !== undefined && batch.formatVersion !== null) {
-    const version = Number(batch.formatVersion);
-    if (!Number.isFinite(version) || version < 1) issues.push(`${label}.formatVersion 应为正数`);
-  }
-  if (batch.templateData !== undefined && batch.templateData !== null) {
-    const template = batch.templateData;
-    if (!isPlainObject(template) || !Array.isArray(template.objects)) {
-      issues.push(`${label}.templateData 缺少有效的 objects 数组`);
-    } else {
-      checkObjectList(template.objects, `${label}.templateData `, issues);
-    }
-  }
-  if (batch.identity !== undefined && batch.identity !== null) {
-    if (!isPlainObject(batch.identity)) {
-      issues.push(`${label}.identity 应为对象`);
-    } else {
-      for (const key of ["sheet", "field"]) {
-        if (batch.identity[key] !== undefined && typeof batch.identity[key] !== "string") {
-          issues.push(`${label}.identity.${key} 应为字符串`);
-        }
-      }
-    }
-  }
-  if (batch.instances === undefined || batch.instances === null) return;
-  if (!Array.isArray(batch.instances)) {
-    issues.push(`${label}.instances 应为数组`);
-    return;
-  }
-  batch.instances.forEach((instance, index) => {
-    const at = `${label}.instances 第 ${index + 1} 项`;
-    if (!isPlainObject(instance)) {
-      issues.push(`${at}: 不是有效对象`);
-      return;
-    }
-    if (instance.overrides !== undefined && instance.overrides !== null) {
-      checkOverrides(instance.overrides, `${at}.overrides`, issues);
-    }
-  });
-}
-
+// 与浏览器预检共用静态纯逻辑，避免模板检查脚本和应用各自维护一套结构规则。
 function checkPaperData(data, label) {
-  const issues = [];
-  if (!isPlainObject(data)) {
-    issues.push(`${label}: 项目内容不是有效对象`);
-    return issues;
-  }
-  if (!isPlainObject(data.canvasData) || !Array.isArray(data.canvasData.objects)) {
-    issues.push(`${label}: 缺少有效的 canvasData.objects`);
-  } else {
-    checkObjectList(data.canvasData.objects, `${label}画布 `, issues);
-  }
-  for (const key of ["settings", "dataSource", "frozenData", "previewData", "batch"]) {
-    const value = data[key];
-    if (value === undefined || value === null) continue;
-    if (!isPlainObject(value)) {
-      issues.push(`${label}: ${key} 格式无效（应为对象）`);
-    }
-  }
-  if (isPlainObject(data.previewData)) {
-    if (!Array.isArray(data.previewData.objects)) {
-      issues.push(`${label}: previewData 缺少有效的 objects 数组`);
-    } else {
-      checkObjectList(data.previewData.objects, `${label}当前页预览 `, issues);
-    }
-  }
-  if (isPlainObject(data.batch)) {
-    checkBatch(data.batch, `${label} batch`, issues);
-  }
-  return issues;
+  return pureLogic.collectProjectStructureIssues(data, label);
 }
 
 function checkPaperFile(rootDir, relPath, fsImpl = fs) {
-  const display = String(relPath).split(path.sep).join("/");
+  const display = toPosix(String(relPath));
   const abs = path.resolve(rootDir, relPath);
   let text;
   try {
