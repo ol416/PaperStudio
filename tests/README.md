@@ -19,6 +19,9 @@ node_modules/、.npm-cache/、tests/.artifacts/ 已在 .gitignore 中忽略。�
     # 修改 JavaScript 后先做语法检查
     node --check static/app.js
 
+    # 项目检查：JavaScript 语法、模板清单/资源与 templates/*.paper 基础结构
+    npm run check
+
     # 纯逻辑：Node VM 加载 static/app.js 的 App/Utils，不启动浏览器
     npm run test:unit
 
@@ -42,12 +45,14 @@ node_modules/、.npm-cache/、tests/.artifacts/ 已在 .gitignore 中忽略。�
 
 脚本显式使用 --test-isolation=none，避免测试运行器再派生子 Node 进程；每个浏览器用例的可隔离性来自独立的 Playwright BrowserContext，不是共享页面或共享 IndexedDB。
 
-当前已在 Chrome 159 + Windows 实测的基线：`npm test` 共 35 项全部通过（13 项单元、22 项浏览器回归，约 22 秒），`node --check static/app.js` 通过。
+当前在 Chrome 159 + Windows 实测：`npm test` 共 47 项全部通过（25 项单元，其中 12 项为项目检查；22 项浏览器回归；约 28 秒），`npm run check` 通过。在禁止派生浏览器的受限沙箱中，不启动浏览器的 `npm run check` 与 `npm run test:unit` 仍可独立运行。
 
 ## 目录
 
 | 路径 | 用途 |
 | --- | --- |
+| scripts/check-project.js | 只读开发检查：`static/app.js` 语法、模板清单 id/name/thumbnail/可选 url、资源存在性与相对路径、`templates/*.paper` 的 JSON/对象/batch/previewData 基础结构；不重写模板。 |
+| tests/unit/project-check.test.js | 检查脚本的 node:test 覆盖：正常清单与空白纸模板、重复 id、缺失 id/name、缺失缩略图/.paper、JSON 损坏、合法旧项目、非法路径、语法错误、结构异常与 CLI 返回码。 |
 | tests/unit/core-logic.test.js | 用 VM 加载真实的 static/app.js 纯逻辑：单位换算、数据集校验/工作簿、实例解析、共享内容作用域、份数展开。 |
 | tests/unit/draft-data-recovery.test.js | 草稿写入失败/读取失败、恢复后落盘，以及缺失本地数据集的同步状态保留（不启动浏览器）。 |
 | tests/unit/recovery-export-logic.test.js | 预检占位/字体收集、历史备份恢复、活对象 ID 同步、导出页循环成功/失败/缺失数据源的状态恢复（桩对象）。 |
@@ -109,4 +114,4 @@ node_modules/、.npm-cache/、tests/.artifacts/ 已在 .gitignore 中忽略。�
 - 自动比较覆盖布局所依赖的页面尺寸、页数、文本关键字、覆盖颜色、关键几何与导出前后状态。已有画布截图与 PNG 的直接像素检查，使用归一化尺寸、抗锯齿容差和错误背景负对照；它不替代跨操作系统/浏览器的像素基线，也未对 PDF 栅格化、SVG 在其他渲染器中的结果做逐像素比较。PDF 内的中文换行与抗锯齿可能有正常渲染差异，jsPDF/svg2pdf 对混合模式、滤镜、CSS 字体的表达有限。
 - 原生打印对话框和真实打印机分页由浏览器/驱动决定，自动化只验证生成的打印文档。需要人工在 Chrome 中打印预览确认物理分页。
 - 常规核对步骤：npm run serve，在隔离浏览器配置中打开 http://127.0.0.1:8000/，插入中文/英文文字、旋转半透明图形、图片、条码和表格，加载数据后切页；分别保存项目、重开、打印预览、导出 PDF/PNG/SVG，对照页面预览及 tests/.artifacts/output/ 的产物。
-- 在受限沙箱中如果 Chromium 启动报 spawn EPERM，原因是宿主禁止派生子进程，不是应用断言失败；请在普通本机终端或允许启动无头浏览器的环境执行 npm test。
+- 在受限沙箱中如果 Chromium 启动报 spawn EPERM 或 mojo 平台通道拒绝访问，原因是宿主禁止派生子进程/浏览器，不是应用断言失败；`npm run check`、`npm run test:unit` 不启动浏览器也不派生子进程，可直接运行；完整 `npm test` 请在普通本机终端或允许启动无头浏览器的环境执行。

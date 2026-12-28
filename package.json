@@ -5,6 +5,7 @@
   "description": "PaperStudio pure frontend label designer",
   "scripts": {
     "serve": "node tests/helpers/static-server.js",
+    "check": "node --check static/app.js && node scripts/check-project.js",
     "test": "node --test --test-isolation=none tests/unit/*.test.js tests/browser/*.test.js",
     "test:unit": "node --test --test-isolation=none tests/unit/*.test.js",
     "test:browser": "node --test --test-isolation=none tests/browser/*.test.js",
