@@ -1,0 +1,19 @@
+{
+  "name": "paperstudio",
+  "version": "0.0.0",
+  "private": true,
+  "description": "PaperStudio pure frontend label designer",
+  "scripts": {
+    "serve": "node tests/helpers/static-server.js",
+    "test": "node --test --test-isolation=none tests/unit/*.test.js tests/browser/*.test.js",
+    "test:unit": "node --test --test-isolation=none tests/unit/*.test.js",
+    "test:browser": "node --test --test-isolation=none tests/browser/*.test.js",
+    "test:core": "node --test --test-isolation=none tests/browser/core.test.js",
+    "test:batch": "node --test --test-isolation=none tests/browser/batch.test.js",
+    "test:recovery": "node --test --test-isolation=none tests/browser/recovery.test.js",
+    "test:output": "node --test --test-isolation=none tests/browser/output.test.js"
+  },
+  "devDependencies": {
+    "playwright-core": "1.66.1"
+  }
+}

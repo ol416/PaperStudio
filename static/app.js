@@ -422,6 +422,8 @@
             imgDirId: null,
             isRequestingPerm: false,
             imgDirCache: {},
+            isUnavailable: false,
+            unavailableReason: "",
           },
           batch: {
             formatVersion: 2,
@@ -947,16 +949,21 @@
           fonts: new Map(),
           availableFonts: [],
 
-          ensureBundledFont: async function (family) {
+          ensureBundledFont: async function (family, opts = {}) {
             if (family !== "SourceHanSansCN" && family !== "SourceHanSerifCN-Bold") return;
-            if (!document.fonts || typeof document.fonts.load !== "function") return;
+            if (!document.fonts || typeof document.fonts.load !== "function") {
+              if (opts.strict) throw new Error("浏览器不支持字体加载");
+              return;
+            }
             try {
               // 内置字体改为按需加载：仅在设计中实际用到时才下载，
               // 加载完成后由 App.init 里的 loadingdone 监听器触发画布重绘。
               const weight = family === "SourceHanSansCN" ? "400" : "normal";
-              await document.fonts.load(`${weight} 16px "${family}"`);
+              const loaded = await document.fonts.load(`${weight} 16px "${family}"`);
+              if (opts.strict && (!loaded || loaded.length === 0)) throw new Error("字体文件未能加载");
             } catch (e) {
               console.warn("内置字体加载失败:", family, e);
+              if (opts.strict) throw e;
             }
           },
 
@@ -1236,6 +1243,28 @@
             };
           },
 
+          // 选中对象后，属性面板会把缺省的 prefixRaw/suffixRaw 规范化为空字符串；这类无语义变化不应多占一步撤销。
+          _snapshotComparable: function (snapshot) {
+            if (typeof snapshot !== "string") return JSON.stringify(snapshot);
+            try {
+              const value = JSON.parse(snapshot);
+              const normalize = (node) => {
+                if (!node || typeof node !== "object") return;
+                if (Array.isArray(node)) {
+                  node.forEach(normalize);
+                  return;
+                }
+                if (node.prefixRaw === "") delete node.prefixRaw;
+                if (node.suffixRaw === "") delete node.suffixRaw;
+                Object.keys(node).forEach((key) => normalize(node[key]));
+              };
+              normalize(value);
+              return JSON.stringify(value);
+            } catch (error) {
+              return snapshot;
+            }
+          },
+
           _pushSnapshot: function (snapshot) {
             this._ensure(this._key());
             const str = typeof snapshot === "string" ? snapshot : JSON.stringify(snapshot);
@@ -1261,7 +1290,10 @@
               this.stackSizes = this.stackSizes.slice(0, this.index + 1);
               this.totalBytes = this.stackSizes.reduce((total, size) => total + size, 0);
             }
-            if (this.index >= 0 && this.stack[this.index] === str) return false;
+            if (this.index >= 0) {
+              const previous = this.stack[this.index];
+              if (previous === str || this._snapshotComparable(previous) === this._snapshotComparable(str)) return false;
+            }
             const currentSize = new TextEncoder().encode(str).byteLength;
             this.stack.push(str);
             this.stackSizes.push(currentSize);
@@ -1328,7 +1360,7 @@
               return;
             }
 
-            if (App.batch.state.templateData) {
+            if (App.batch.state.templateData && !(App.state.paperType === "label" && App.state.label.mode === "design")) {
               if (!App.batch.state.activeInstanceId) App.batch.ensureActivePageBaseline();
               const result = App.batch.commitActiveEdit() || {};
               this._pushSnapshot(this._buildTemplateSnapshot());
@@ -1368,21 +1400,20 @@
               App.batch.undoLabel();
               return;
             }
-            if (this.index <= 0) return;
+            if (this.index <= 0) return false;
             this.index--;
             this.indicesByKey[this.activeKey] = this.index;
-            this.load(this.stack[this.index]);
+            return this.load(this.stack[this.index]);
           },
 
           redo: function () {
             if (App.state.paperType === "label" && App.state.label.mode === "preview") {
-              App.batch.redoLabel();
-              return;
+              return App.batch.redoLabel();
             }
-            if (this.index >= this.stack.length - 1) return;
+            if (this.index >= this.stack.length - 1) return false;
             this.index++;
             this.indicesByKey[this.activeKey] = this.index;
-            this.load(this.stack[this.index]);
+            return this.load(this.stack[this.index]);
           },
 
           load: async function (jsonStr) {
@@ -1465,11 +1496,21 @@
               });
             }
 
+            // 可选的当前页渲染快照：数据源缺失时仍能显示保存前的当前页（含单页覆盖与行数据），旧版本会忽略该字段。
+            let previewData = null;
+            if (!opts.canvasData && App.batch.state.templateData && App.batch.state.activeInstanceId && App.state.paperType !== "label") {
+              previewData = App.canvas.toJSON(CUSTOM_PROPS);
+              previewData.objects = (previewData.objects || []).filter((o) => !o.isGrid);
+              previewData.objects.forEach((obj) => {
+                if (obj.type === "image" && obj.dataBinding && obj.src && obj.src.startsWith("blob:")) obj.src = "";
+              });
+            }
+
             let dataSource = null;
             if (opts.includeDataSource) {
               const dsState = App.state.dataSource;
               const hasProjectSource =
-                dsState.isActive &&
+                (dsState.isActive || dsState.isUnavailable) &&
                 (dsState.sourceKind === "local" ? !!dsState.datasetId : !!dsState.fileHandleId);
               dataSource = hasProjectSource
                 ? {
@@ -1504,6 +1545,7 @@
                 multiplier: opts.thumbnailMultiplier ?? 0.5,
               }),
               canvasData,
+              ...(previewData ? { previewData } : {}),
               dataSource,
               ...(frozenData ? { frozenData } : {}),
 	              batch: opts.includeBatch === false ? null : App.batch.state.templateData ? App.batch.serializeState() : null,
@@ -1552,6 +1594,12 @@
             const json = App.canvas.toJSON(CUSTOM_PROPS);
             json.objects = (json.objects || []).filter((obj) => !obj.isGrid);
             this._assignObjectIds(json.objects);
+            // toJSON 返回独立副本；把生成的稳定 ID 同步回顶层活对象，避免新增对象每次提交都被当成新 ID。
+            const liveObjects = (App.canvas.getObjects() || []).filter((obj) => !obj.isGrid);
+            json.objects.forEach((serialized, index) => {
+              const live = liveObjects[index];
+              if (live && serialized && serialized.id && live.id !== serialized.id) live.id = serialized.id;
+            });
             // Fabric 的自定义属性可能仍引用画布上的配置对象。基线必须独立，
             // 否则修改 serialConfig 会同时改掉基线，提交时无法识别规则变化。
             return this._clone(json);
@@ -2154,7 +2202,9 @@
             return replacement;
           },
 
-          _hydrateCanvas: async function (instance) {
+          _hydrateCanvas: async function (instance, opts = {}) {
+            const isCurrent = typeof opts.isCurrent === "function" ? opts.isCurrent : () => true;
+            if (!isCurrent()) return false;
             const tasks = [];
             const objects = [...App.canvas.getObjects()];
             for (let obj of objects) {
@@ -2169,6 +2219,7 @@
                   App.barcode
                     .createOrUpdate(obj, obj.barcodeConfig)
                     .then((replacement) => {
+                      if (!isCurrent()) return;
                       this._copyObjectMeta(obj, replacement);
                       const index = App.canvas.getObjects().indexOf(obj);
                       App.canvas.remove(obj);
@@ -2187,7 +2238,9 @@
               }
             }
             await Promise.all(tasks);
+            if (!isCurrent()) return false;
             App.canvas.renderAll();
+            return true;
           },
 
           _setBatchEditable: function () {
@@ -2197,9 +2250,13 @@
             });
           },
 
-          loadInstance: async function (instance) {
-            if (this._loading) return;
+          loadInstance: async function (instance, opts = {}) {
+            const isCurrent = typeof opts.isCurrent === "function" ? opts.isCurrent : () => true;
+            if (!isCurrent()) return false;
+            // 过期加载遗留的 busy 标记不能阻塞回滚或后续正常载入；每次调用以独立的守卫函数标识所有权。
+            if (this._loading && !(this._loadingGuard && !this._loadingGuard())) return false;
             this._loading = true;
+            this._loadingGuard = isCurrent;
             const wasLocked = App.history.locked;
             App.history.locked = true;
             try {
@@ -2207,8 +2264,10 @@
               await new Promise((resolve) => {
                 App.canvas.loadFromJSON(resolved, () => resolve());
               });
+              if (!isCurrent()) return false;
               App.paper.drawGrid();
-              await this._hydrateCanvas(instance);
+              const hydrated = await this._hydrateCanvas(instance, { isCurrent });
+              if (!isCurrent() || hydrated === false) return false;
               this._setBatchEditable();
               instance._baseline = this._canvasJson();
               this.state.activeInstanceId = instance.id;
@@ -2218,32 +2277,44 @@
               App.ui.updateLayerList();
               App.ui.updateInspector();
               this.updateUI();
+              return true;
             } finally {
-              App.history.locked = wasLocked;
-              this._loading = false;
-              App.canvas.requestRenderAll();
+              if (this._loadingGuard === isCurrent) {
+                this._loading = false;
+                this._loadingGuard = null;
+                if (isCurrent()) {
+                  App.history.locked = wasLocked;
+                  App.canvas.requestRenderAll();
+                }
+              }
             }
           },
 
-          deactivate: async function () {
-            if (!this.state.templateData) return;
+          deactivate: async function (opts = {}) {
+            const isCurrent = typeof opts.isCurrent === "function" ? opts.isCurrent : () => true;
+            if (!isCurrent() || !this.state.templateData) return false;
             this.captureActive();
             const template = this._clone(this.state.templateData);
             const wasLocked = App.history.locked;
             App.history.locked = true;
             try {
               await new Promise((resolve) => App.canvas.loadFromJSON(template, () => resolve()));
+              if (!isCurrent()) return false;
               App.paper.drawGrid();
               App.canvas.renderAll();
             } finally {
-              App.history.locked = wasLocked;
+              if (isCurrent()) App.history.locked = wasLocked;
             }
+            if (!isCurrent()) return false;
             this.state.activeInstanceId = "";
+            return true;
           },
 
           activatePage: async function (pageIndex, opts = {}) {
+            const isCurrent = typeof opts.isCurrent === "function" ? opts.isCurrent : () => true;
+            if (!isCurrent()) return false;
             const totalPages = Math.max(1, opts.totalPages || App.dataSource.calculateTotalPages());
-            if (App.state.paperType === "label" && App.state.label.mode === "preview") return false;
+            if (App.state.paperType === "label") return false;
             if (!this.shouldHandlePage(totalPages)) return false;
             this.ensureTemplate();
             this.reconcileInstances(totalPages);
@@ -2258,10 +2329,12 @@
             this.state.activePageIndex = safeIndex;
             App.state.currentDataIndex = safeIndex;
             if (force || this.state.activeInstanceId !== instance.id) {
-              await this.loadInstance(instance);
+              const loaded = await this.loadInstance(instance, { isCurrent });
+              if (!isCurrent() || loaded === false) return false;
             } else {
               this.updateUI();
             }
+            if (!isCurrent()) return false;
             App.dataSource.updateNavUI();
             return true;
           },
@@ -2607,9 +2680,6 @@
               "batchInstanceId",
               "templateObjectId",
               "batchLabelOrigin",
-              "syncMode",
-              "sharedId",
-              "refId",
               "selectable",
               "evented",
               "editable",
@@ -3165,10 +3235,20 @@
               if (!["i-text", "textbox", "text"].includes(obj.type)) return;
               const edit = liveDiff.content?.[id];
               const saved = previousContent[id];
-              const raw = edit && Object.prototype.hasOwnProperty.call(edit, "rawContent")
-                ? edit.rawContent
-                : saved?.rawContent;
-              if (raw === undefined) return;
+              let raw = saved?.rawContent;
+              if (edit && Object.prototype.hasOwnProperty.call(edit, "rawContent")) {
+                const expected = this._expectedRaw(obj, instance);
+                const runtimeValue = expected !== null && String(edit.rawContent ?? "") === String(expected);
+                // 绑定字段/动态文本随数据刷新产生的值不是手写内容：只改样式时不能把它锁成单页内容覆盖，否则重连数据源后不再刷新。
+                raw = runtimeValue ? undefined : edit.rawContent;
+              }
+              if (raw === undefined) {
+                if (overrides.content[id]) {
+                  delete overrides.content[id].rawContent;
+                  if (!Object.keys(overrides.content[id]).length) delete overrides.content[id];
+                }
+                return;
+              }
               overrides.content[id] ||= {};
               overrides.content[id].rawContent = raw;
             });
@@ -3200,7 +3280,7 @@
           // 所有需要“先保存当前页”的入口都走统一提交：普通模式写模板，只有显式例外模式写覆盖
           captureActive: function () {
             if (this._loading || App.history.locked) return { changed: false };
-            if (App.state.paperType === "label" && App.state.label.mode === "preview") return { changed: false };
+            if (App.state.paperType === "label") return { changed: false };
             if (!this.state.templateData) return { changed: false };
             if (!this.state.activeInstanceId) this.ensureActivePageBaseline();
             return this.commitActiveEdit();
@@ -3925,11 +4005,16 @@
           _suspended: false,
           _chain: null,
           _sessionId: null,
+          _pendingVersion: 0,
+          _lastError: null,
+          _lastErrorToastAt: 0,
+          _lastErrorToastText: "",
 
           // 画布 / 纸张 / 数据源变更后调用，防抖合并写入
           schedule: function () {
             if (!this.ready || this._suspended) return;
             this.hasPending = true;
+            this._pendingVersion++;
             clearTimeout(this.timer);
             this.timer = setTimeout(() => this.save(), 500);
           },
@@ -3946,6 +4031,11 @@
           // 打开/加载工程期间挂起，避免"仅打开未修改"也生成草稿
           suspend: function () {
             this._suspended = true;
+            // 加载/回滚期间不要让此前排队的写入把半成品当成草稿保存。
+            if (this.timer) {
+              clearTimeout(this.timer);
+              this.timer = null;
+            }
           },
 
           beginSession: function (sessionId) {
@@ -3957,13 +4047,19 @@
           },
 
           save: function () {
-            this.timer = null;
-            this.hasPending = false;
-            // 串行化写入，避免防抖/立即落盘并发时互相覆盖
-            this._chain = (this._chain || Promise.resolve()).then(() => this._saveNow());
+            if (this.timer) {
+              clearTimeout(this.timer);
+              this.timer = null;
+            }
+            this.hasPending = true;
+            const version = this._pendingVersion;
+            // 串行化写入，避免防抖/立即落盘并发时互相覆盖；调用方可以 await 本次结果
+            const task = () => this._saveNow(version);
+            this._chain = (this._chain || Promise.resolve()).catch(() => {}).then(task);
+            return this._chain;
           },
 
-          _saveNow: async function () {
+          _saveNow: async function (version) {
             try {
               const snapshot = App.project.buildSnapshot({
                 includeDataSource: true,
@@ -3971,29 +4067,60 @@
               });
               if (!this._sessionId) this.beginSession();
               snapshot.draftSessionId = this._sessionId;
+              // 读取失败不能当成“没有旧草稿”，否则会用新列表覆盖浏览器里仍可恢复的草稿。
               const list = await this._loadList();
               list.unshift(snapshot);
               // 末位删除：超过上限时丢弃最旧（末尾）的草稿
               if (list.length > this.maxDrafts) list.splice(this.maxDrafts);
               await idbKeyval.set(this.storageKey, list);
               this.lastSavedAt = Date.now();
+              this.lastError = null;
               this._pendingList = list;
+              if (version === this._pendingVersion && !this.timer) this.hasPending = false;
+              this._setSaveStatus();
               this.renderList();
+              return true;
             } catch (e) {
               console.error("自动保存草稿失败", e);
+              this.hasPending = true;
+              this.lastError = { message: e?.message || String(e || "未知错误"), at: Date.now() };
+              this._pendingList = Array.isArray(this._pendingList) ? this._pendingList : [];
+              this._notifySaveFailure(this.lastError);
+              return false;
             }
           },
 
           _loadList: async function () {
-            try {
-              const stored = await idbKeyval.get(this.storageKey);
-              if (Array.isArray(stored)) {
-                return stored.filter((d) => d && d.canvasData && d.canvasData.objects && d.settings);
-              }
-              // 兼容旧版单草稿格式，自动迁移为数组
-              if (stored && stored.canvasData && stored.canvasData.objects && stored.settings) return [stored];
-            } catch (e) {}
+            const stored = await idbKeyval.get(this.storageKey);
+            if (Array.isArray(stored)) {
+              return stored.filter((d) => d && d.canvasData && d.canvasData.objects && d.settings);
+            }
+            // 兼容旧版单草稿格式，自动迁移为数组
+            if (stored && stored.canvasData && stored.canvasData.objects && stored.settings) return [stored];
             return [];
+          },
+
+          _setSaveStatus: function () {
+            const status = document.getElementById("draftSaveStatus");
+            if (!status) return;
+            const failed = !!this.lastError;
+            status.classList.toggle("hidden", !failed);
+            status.classList.toggle("flex", failed);
+            const text = status.querySelector("span");
+            if (text) text.textContent = failed ? "草稿保存失败，请导出项目" : "";
+            const btn = document.getElementById("draftMenuBtn");
+            if (btn) btn.title = failed ? "自动草稿未保存；当前修改仍在画布中，请用“保存”导出项目文件" : "未保存的草稿（每次修改自动保存）";
+          },
+
+          _notifySaveFailure: function (error) {
+            this._setSaveStatus();
+            const message = error?.message || "浏览器存储不可用";
+            const now = Date.now();
+            // 同类错误合并提示，避免每个防抖周期都弹一次；状态条持续显示直到下次保存成功。
+            if (message === this._lastErrorToastText && now - this._lastErrorToastAt < 30000) return;
+            this._lastErrorToastAt = now;
+            this._lastErrorToastText = message;
+            Utils.toast("自动保存草稿失败：" + message + "。当前修改仍可继续编辑，请及时点击“保存”导出项目文件。", "error");
           },
 
           clear: function () {
@@ -4003,8 +4130,10 @@
               this.timer = null;
             }
             this.lastSavedAt = null;
+            this.lastError = null;
             this._pendingList = [];
             this._sessionId = null;
+            this._setSaveStatus();
             this.renderList();
             idbKeyval.del(this.storageKey).catch(() => {});
           },
@@ -4030,6 +4159,8 @@
                 }
                 this._pendingList = kept;
                 this.lastSavedAt = null;
+                this.lastError = null;
+                this._setSaveStatus();
                 this.renderList();
               })
               .catch((e) => console.error("清理当前草稿失败", e));
@@ -4040,9 +4171,11 @@
           checkDraft: async function () {
             try {
               this._pendingList = await this._loadList();
+              this._setSaveStatus();
               this.renderList();
             } catch (e) {
               console.error("读取草稿失败", e);
+              Utils.toast("读取草稿失败：" + (e?.message || "浏览器存储不可用") + "。当前编辑不受影响。", "error");
             }
           },
 
@@ -4116,13 +4249,36 @@
 
           restore: async function (index) {
             const draft = this._pendingList?.[index];
-            if (!draft || !draft.canvasData || !draft.settings) return;
+            if (!draft || !draft.canvasData || !draft.settings) {
+              Utils.toast("草稿恢复失败，当前设计已保留：草稿内容不完整或已损坏", "error");
+              return false;
+            }
+            let draftForLoad = draft;
+            let newSessionId = "";
             if (!draft.draftSessionId) {
-              draft.draftSessionId = Utils.generateUniqueId();
-              await idbKeyval.set(this.storageKey, this._pendingList);
+              newSessionId = Utils.generateUniqueId();
+              draftForLoad = { ...draft, draftSessionId: newSessionId };
             }
             App.ui.showLoading("正在恢复草稿...");
-            App.io.loadProjectData(draft, { markUnsaved: true });
+            const ok = await App.io.loadProjectData(draftForLoad, {
+              markUnsaved: true,
+              errorPrefix: "草稿恢复失败，当前设计已保留",
+            });
+            if (!ok) {
+              App.ui.hideLoading();
+              return false;
+            }
+            // 只有恢复成功才把新会话 ID 写回草稿列表，失败时保留原列表和当前工作。
+            if (newSessionId) {
+              draft.draftSessionId = newSessionId;
+              try {
+                await idbKeyval.set(this.storageKey, this._pendingList);
+              } catch (e) {
+                console.warn("草稿已恢复，但保存会话 ID 失败", e);
+              }
+            }
+            this.renderList();
+            return true;
           },
 
           remove: async function (index) {
@@ -4197,7 +4353,12 @@
             await this._persist();
             this.render();
             App.ui.showLoading("正在打开最近项目...");
-            App.io.loadProjectData(item.data, { markUnsaved: true });
+            const ok = await App.io.loadProjectData(item.data, {
+              markUnsaved: true,
+              errorPrefix: "最近项目打开失败，当前设计已保留",
+            });
+            if (!ok) App.ui.hideLoading();
+            return ok;
           },
 
           remove: async function (index) {
@@ -5299,19 +5460,28 @@
             );
             if (!ok) return;
             App.ui.showLoading("正在准备重新输出...");
-            await App.io.loadProjectData(item.data, { markUnsaved: true });
+            const restored = await App.io.loadProjectData(item.data, {
+              markUnsaved: true,
+              errorPrefix: "历史记录恢复失败，当前设计已保留",
+            });
+            if (!restored) return;
             if (item.kind === "print") await App.io.print();
             else if (item.kind === "pdf") await App.io.exportPDF();
             else if (item.kind === "png") await App.io.exportPNG();
             else if (item.kind === "svg") await App.io.exportSVG();
           },
 
-          restore: function (index) {
+          restore: async function (index) {
             const item = this._list[index];
-            if (!this.canReplay(item)) return;
-            if (!window.confirm("将用该记录的设计覆盖当前画布，是否继续？")) return;
+            if (!this.canReplay(item)) return false;
+            if (!window.confirm("将用该记录的设计覆盖当前画布，是否继续？")) return false;
             App.ui.showLoading("正在恢复历史设计...");
-            App.io.loadProjectData(item.data, { markUnsaved: true });
+            const ok = await App.io.loadProjectData(item.data, {
+              markUnsaved: true,
+              errorPrefix: "历史记录恢复失败，当前设计已保留",
+            });
+            if (!ok) App.ui.hideLoading();
+            return ok;
           },
 
           remove: async function (index) {
@@ -6739,20 +6909,25 @@
             }
           },
 
-          loadFromHandle: async function (handle, handleId) {
+          loadFromHandle: async function (handle, handleId, opts = {}) {
+            const isCurrent = typeof opts.isCurrent === "function" ? opts.isCurrent : () => true;
+            if (!isCurrent()) return false;
             this.closePrintRows();
             let perm = await handle.queryPermission({
               mode: "read",
             });
+            if (!isCurrent()) return false;
             if (perm !== "granted") {
               const granted = await this.requestPermissionUI(handle);
+              if (!isCurrent()) return false;
               if (!granted) {
-                this.close();
-                return;
+                await this.close({ isCurrent });
+                return false;
               }
             }
 
             try {
+              if (!isCurrent()) return false;
 	              App.batch.captureActive();
               App.canvas.renderOnAddRemove = false;
               let file;
@@ -6761,13 +6936,15 @@
               } catch (fileErr) {
                 if (fileErr.name === "NotFoundError" || fileErr.name === "NotReadableError") {
                   if (handleId) await idbKeyval.del(handleId);
+                  if (!isCurrent()) return false;
                   Utils.toast(`文件已失效: ${handle.name}`, "error");
-                  this.close();
-                  return;
+                  await this.close({ isCurrent });
+                  return false;
                 }
                 throw fileErr;
               }
 
+              if (!isCurrent()) return false;
               App.state.dataSource.lastModified = file.lastModified;
               let workbook;
               if (/\.(csv|txt)$/i.test(handle.name)) {
@@ -6799,16 +6976,18 @@
                   cellFormula: false,
                 });
               }
+              if (!isCurrent()) return false;
               const validSheetNames = workbook.SheetNames.filter((name) => {
                 const ws = workbook.Sheets[name];
                 return ws["!ref"];
               });
               if (validSheetNames.length === 0) {
                 Utils.toast("导入失败：表格内容为空", "error");
-                this.close();
-                return;
+                await this.close({ isCurrent });
+                return false;
               }
 
+              if (!isCurrent()) return false;
               const s = App.state.dataSource;
               s.fileHandle = handle;
               s.fileHandleId = handleId;
@@ -6819,6 +6998,8 @@
               s.sheetNames = validSheetNames;
               s.isActive = true;
               s.frozen = false;
+              s.isUnavailable = false;
+              s.unavailableReason = "";
               this._sheetCache = {};
               if (!s.currentSheet || !s.sheetNames.includes(s.currentSheet)) {
                 s.currentSheet = s.sheetNames[0];
@@ -6829,43 +7010,68 @@
               if (act && act.dataBinding && act.dataBinding.type === "variable" && s.headers.length > 0) {
                 act.dataBinding.sheet = s.currentSheet;
                 act.dataBinding.field = s.headers[0];
-                setTimeout(() => App.ui.updateInspector(), 0);
+                setTimeout(() => {
+                  if (isCurrent()) App.ui.updateInspector();
+                }, 0);
               }
 
 	              App.batch.invalidate();
               if (App.state.paperType === "label" && App.state.label.mode === "preview") {
-                await App.label.renderPreview();
+                await App.label.renderPreview({ isCurrent });
               } else {
-                await this.renderPage(App.batch._restoreInstanceId ? App.state.batch.activePageIndex || 0 : 0);
+                await this.renderPage(App.batch._restoreInstanceId ? App.state.batch.activePageIndex || 0 : 0, { isCurrent });
               }
+              if (!isCurrent()) return false;
               this.updateNavUI();
+              return true;
             } catch (e) {
+              if (!isCurrent()) return false;
               console.error(e);
               Utils.toast("文件读取失败", "error");
-              this.close();
+              await this.close({ isCurrent });
+              return false;
             } finally {
-              App.canvas.renderOnAddRemove = true;
-              App.canvas.requestRenderAll();
+              if (isCurrent()) {
+                App.canvas.renderOnAddRemove = true;
+                App.canvas.requestRenderAll();
+              }
             }
           },
 
           loadLocalDataset: async function (id, opts = {}) {
+            const isCurrent = typeof opts.isCurrent === "function" ? opts.isCurrent : () => true;
+            if (!isCurrent()) return false;
             let dataset;
             let workbook;
+            this._lastLocalLoadFailure = "";
             try {
               dataset = await App.localData.load(id);
-              if (!dataset) {
-                Utils.toast("找不到该本地数据源", "error");
-                return false;
-              }
+            } catch (e) {
+              if (!isCurrent()) return false;
+              console.error(e);
+              this._lastLocalLoadFailure = "invalid";
+              if (!opts.fromProject) Utils.toast(e.message || "本地数据源无法读取", "error");
+              return false;
+            }
+            // IndexedDB 读取可能晚于项目加载超时；令牌过期后不得写入数据源、调用渲染或弹提示。
+            if (!isCurrent()) return false;
+            if (!dataset) {
+              this._lastLocalLoadFailure = "missing";
+              if (!opts.fromProject) Utils.toast("找不到该本地数据源", "error");
+              return false;
+            }
+            try {
               workbook = App.localData.toWorkbook(dataset);
             } catch (e) {
+              if (!isCurrent()) return false;
               console.error(e);
-              Utils.toast(e.message || "本地数据源无法读取", "error");
+              this._lastLocalLoadFailure = "invalid";
+              if (!opts.fromProject) Utils.toast(e.message || "本地数据源无法读取", "error");
               return false;
             }
 
             try {
+              if (!isCurrent()) return false;
               App.batch.captureActive();
               App.canvas.renderOnAddRemove = false;
               this.closePrintRows();
@@ -6882,29 +7088,182 @@
               s.currentSheet = workbook.SheetNames.includes(preferredSheet) ? preferredSheet : workbook.SheetNames[0] || "";
               s.isActive = true;
               s.frozen = false;
+              s.isUnavailable = false;
+              s.unavailableReason = "";
               if (!opts.preserveIndex && !sameDataset) App.state.currentDataIndex = 0;
               this._sheetCache = {};
               this.processCurrentSheet(true);
               App.batch.invalidate();
               if (App.state.paperType === "label" && App.state.label.mode === "preview") {
-                await App.label.renderPreview();
+                await App.label.renderPreview({ isCurrent });
               } else {
-                await this.renderPage(App.state.currentDataIndex || 0);
+                await this.renderPage(App.state.currentDataIndex || 0, { isCurrent });
               }
+              if (!isCurrent()) return false;
               this.updateNavUI();
               return true;
             } catch (e) {
+              if (!isCurrent()) return false;
               console.error(e);
-              Utils.toast("本地数据源加载失败", "error");
+              this._lastLocalLoadFailure = "render";
+              if (!opts.fromProject) Utils.toast("本地数据源加载失败", "error");
               return false;
             } finally {
-              App.canvas.renderOnAddRemove = true;
-              App.canvas.requestRenderAll();
+              if (isCurrent()) {
+                App.canvas.renderOnAddRemove = true;
+                App.canvas.requestRenderAll();
+              }
             }
           },
 
           reloadLocalDataset: async function (id) {
             return this.loadLocalDataset(id, { preserveIndex: true });
+          },
+
+          // 保留工程对缺失数据集的引用、绑定与批量实例，只标记数据源当前不可用。
+          markSourceUnavailable: function (meta = {}, reason = "missing") {
+            this.cancelBindingRefresh();
+            const prev = App.state.dataSource || {};
+            App.state.dataSource = {
+              fileHandle: null,
+              fileHandleId: meta.fileHandleId || prev.fileHandleId || "",
+              sourceKind: meta.sourceKind || prev.sourceKind || "local",
+              datasetId: meta.datasetId || prev.datasetId || "",
+              fileName: meta.fileName || prev.fileName || "本地数据源",
+              workbook: null,
+              sheetNames: [],
+              currentSheet: meta.currentSheet || prev.currentSheet || "",
+              data: [],
+              headers: [],
+              isActive: false,
+              copyField: prev.copyField || "",
+              printRows: null,
+              identityField: meta.identityField || prev.identityField || App.batch.state.identity.field || "",
+              imgDirHandle: prev.imgDirHandle || null,
+              imgDirId: meta.imgDirId || prev.imgDirId || null,
+              imgDirCache: prev.imgDirCache || {},
+              frozen: false,
+              isUnavailable: true,
+              unavailableReason: reason,
+            };
+            this._sheetCache = {};
+            this._invalidateVirtual();
+            this.updateUI();
+            this.updateNavUI();
+          },
+
+          _unavailableReasonText: function (reason) {
+            if (reason === "invalid") return "内容已损坏或无法识别";
+            if (reason === "render") return "读取时发生错误";
+            return "已被删除或不在当前浏览器中";
+          },
+
+          updateUnavailableUI: function () {
+            const panel = document.getElementById("dsUnavailableState");
+            if (!panel) return;
+            const s = App.state.dataSource;
+            if (!s.isUnavailable) {
+              panel.classList.add("hidden");
+              panel.classList.remove("flex");
+              return;
+            }
+            panel.classList.remove("hidden");
+            panel.classList.add("flex");
+            const text = document.getElementById("dsUnavailableText");
+            if (text) {
+              const name = s.fileName || s.datasetId || "本地数据源";
+              text.innerText = `项目引用的数据源“${name}”${this._unavailableReasonText(s.unavailableReason)}。请重新关联原数据源，或导入包含相同字段的数据文件。`;
+            }
+            const retry = document.getElementById("dsRetryLocalBtn");
+            if (retry) retry.classList.toggle("hidden", !(s.sourceKind === "local" && s.datasetId));
+            this.refreshUnavailableUI();
+          },
+
+          refreshUnavailableUI: async function () {
+            const select = document.getElementById("dsRelinkSelect");
+            if (!select || !App.state.dataSource.isUnavailable) return;
+            const seq = (this._relinkSeq = (this._relinkSeq || 0) + 1);
+            const previous = select.value;
+            let metas = [];
+            try {
+              metas = await App.localData.list();
+            } catch (e) {
+              console.warn("读取本地数据源列表失败", e);
+            }
+            if (seq !== this._relinkSeq || !App.state.dataSource.isUnavailable) return;
+            select.innerHTML = "";
+            const placeholder = document.createElement("option");
+            placeholder.value = "";
+            placeholder.textContent = metas.length ? "请选择本地数据源…" : "暂无可关联的本地数据源";
+            select.appendChild(placeholder);
+            metas.forEach((meta) => {
+              const opt = document.createElement("option");
+              opt.value = meta.id;
+              opt.textContent = `${meta.name}（${Number(meta.rowCount) || 0} 行）`;
+              select.appendChild(opt);
+            });
+            select.value = metas.some((meta) => meta.id === previous) ? previous : "";
+          },
+
+          retryUnavailableSource: async function () {
+            const s = App.state.dataSource;
+            if (!s.isUnavailable || s.sourceKind !== "local" || !s.datasetId) {
+              Utils.toast("没有可重试的本地数据源，请重新选择数据文件", "info");
+              return false;
+            }
+            const meta = {
+              sourceKind: "local",
+              datasetId: s.datasetId,
+              fileName: s.fileName,
+              currentSheet: s.currentSheet,
+              identityField: s.identityField,
+              imgDirId: s.imgDirId,
+            };
+            App.ui.showLoading("正在重新读取数据源...");
+            const ok = await this.loadLocalDataset(s.datasetId, {
+              sheet: meta.currentSheet,
+              preserveIndex: true,
+              fromProject: true,
+            });
+            App.ui.hideLoading();
+            if (ok) {
+              Utils.toast(`已重新关联数据源“${App.state.dataSource.fileName}”，数据预览已恢复`, "success");
+              return true;
+            }
+            const reason = this._lastLocalLoadFailure || "missing";
+            if (!App.state.dataSource.isUnavailable) this.markSourceUnavailable(meta, reason);
+            else {
+              App.state.dataSource.unavailableReason = reason;
+              this.updateUI();
+            }
+            Utils.toast("重新读取数据源失败：" + this._unavailableReasonText(reason) + "。项目设计和绑定仍已保留。", "error");
+            return false;
+          },
+
+          relinkLocalFromPicker: async function () {
+            const select = document.getElementById("dsRelinkSelect");
+            const id = select?.value || "";
+            if (!id) {
+              Utils.toast("请先选择一个本地数据源", "info");
+              return false;
+            }
+            const meta = { ...App.state.dataSource };
+            App.ui.showLoading("正在关联本地数据源...");
+            const ok = await this.loadLocalDataset(id, { preserveIndex: true, fromProject: true });
+            App.ui.hideLoading();
+            if (ok) {
+              Utils.toast(`已重新关联数据源“${App.state.dataSource.fileName}”，数据预览已恢复`, "success");
+              return true;
+            }
+            const reason = this._lastLocalLoadFailure || "missing";
+            if (!App.state.dataSource.isUnavailable) this.markSourceUnavailable(meta, reason);
+            else this.refreshUnavailableUI();
+            Utils.toast("关联数据源失败：" + this._unavailableReasonText(reason) + "。项目设计和绑定仍已保留。", "error");
+            return false;
+          },
+
+          chooseReplacementSource: function () {
+            return this.openFile();
           },
 
           processCurrentSheet: function (skipRender = false) {
@@ -7397,6 +7756,8 @@
               const itemsPerPage = Math.max(1, cfg.labelCols * cfg.labelRows);
               return Math.max(1, Math.ceil(totalItems / itemsPerPage));
             }
+            // 数据集缺失时不能把页面数当成 1 行空数据，也不触碰实例中的已有覆盖。
+            if (s.isUnavailable) return 1;
             if (this._virtualEnabled()) {
               return this._virtualTotal();
             }
@@ -7451,10 +7812,14 @@
           },
 
           close: async function (opts = {}) {
+            const isCurrent = typeof opts.isCurrent === "function" ? opts.isCurrent : () => true;
+            if (!isCurrent()) return false;
 	            if (!opts.preserveBatch) {
-	              await App.batch.deactivate();
+	              await App.batch.deactivate({ isCurrent });
+                if (!isCurrent()) return false;
 	              App.batch.reset();
 	            }
+            if (!isCurrent()) return false;
             this.closePrintRows();
             const copyField = opts.preserveCopyField ? App.state.dataSource.copyField || "" : "";
             App.state.dataSource = {
@@ -7472,11 +7837,15 @@
               copyField,
               printRows: null,
 	              identityField: opts.preserveBatch ? App.batch.state.identity.field || "" : "",
+              isUnavailable: false,
+              unavailableReason: "",
             };
             this._invalidateVirtual();
             this.updateUI();
-	            if (!opts.preserveBatch) this.renderPage(0);
+	            if (!opts.preserveBatch) await this.renderPage(0, { isCurrent });
+            if (!isCurrent()) return false;
             this.updateNavUI();
+            return true;
           },
 
           updateUI: function () {
@@ -7488,9 +7857,19 @@
             const rowCount = document.getElementById("dsRowCount");
             const fieldList = document.getElementById("dsFieldList");
             const warning = document.getElementById("dsMissingWarning");
+            if (s.isUnavailable) {
+              noData.classList.add("hidden");
+              loaded.classList.add("hidden");
+              loaded.classList.remove("flex");
+              if (warning) warning.classList.add("hidden");
+              this.updateUnavailableUI();
+              return;
+            }
+            this.updateUnavailableUI();
             if (!s.isActive) {
               noData.classList.remove("hidden");
               loaded.classList.add("hidden");
+              loaded.classList.remove("flex");
               if (warning) warning.classList.add("hidden");
               return;
             }
@@ -7645,7 +8024,7 @@
             warning.classList.remove("hidden");
           },
 
-          setCopyField: function (value) {
+          setCopyField: async function (value) {
             const s = App.state.dataSource;
 	            App.batch.captureActive();
 	            App.batch.invalidate();
@@ -7655,9 +8034,9 @@
             this.updateUI();
             this.updateNavUI();
             if (App.state.paperType === "label" && App.state.label.mode === "preview") {
-              App.label.renderPreview();
+              await App.label.renderPreview();
             } else {
-              this.renderPage(0);
+              await this.renderPage(0);
             }
             const notices = [];
             if (this._vmRowTruncated) notices.push(`单行份数超过上限 ${this.maxRowCopies}，已按上限处理`);
@@ -7756,9 +8135,16 @@
             }
           },
 
-          renderPage: async function (pageIndex) {
+          renderPage: async function (pageIndex, opts = {}) {
+            const isCurrent = typeof opts.isCurrent === "function" ? opts.isCurrent : () => true;
+            if (!isCurrent()) return false;
             const s = App.state.dataSource;
-            if (App.state.paperType === "label" && App.state.label.mode === "preview") return;
+            if (App.state.paperType === "label" && App.state.label.mode === "preview") return false;
+            // 缺失数据源时保留画布上已恢复的预览、绑定和可编辑状态，等待重新关联。
+            if (s.isUnavailable) {
+              this.updateNavUI();
+              return false;
+            }
             const max = this.calculateTotalPages();
             pageIndex = Math.max(0, Math.min(pageIndex, max - 1));
             if (max === 0) pageIndex = 0;
@@ -7795,21 +8181,28 @@
               });
             }
 
-            if (await App.batch.activatePage(pageIndex, { totalPages: max })) {
+            if (await App.batch.activatePage(pageIndex, { totalPages: max, isCurrent })) {
+              if (!isCurrent()) return false;
               // 批量模式下实例已切换，但绑定元素仍需按最新数据源刷新（单独改过内容的除外）
-              await this._applyRowContent({ rowIndex, pageIndex, totalPages: max, virt, respectOverrides: true });
+              await this._applyRowContent({ rowIndex, pageIndex, totalPages: max, virt, respectOverrides: true, isCurrent });
+              if (!isCurrent()) return false;
               App.canvas.requestRenderAll();
               this.updateNavUI();
-              return;
+              return true;
             }
+            if (!isCurrent()) return false;
             App.state.currentDataIndex = pageIndex;
-            await this._applyRowContent({ rowIndex, pageIndex, totalPages: max, virt, respectOverrides: false });
+            await this._applyRowContent({ rowIndex, pageIndex, totalPages: max, virt, respectOverrides: false, isCurrent });
+            if (!isCurrent()) return false;
             App.canvas.requestRenderAll();
             this.updateNavUI();
+            return true;
           },
 
           // 把画布上的动态元素同步到当前数据行的最新取值
           _applyRowContent: async function (opts) {
+            const isCurrent = typeof opts?.isCurrent === "function" ? opts.isCurrent : () => true;
+            if (!isCurrent()) return false;
             const rowIndex = opts?.rowIndex || 0;
             const pageIndex = opts?.pageIndex || 0;
             const totalPages = opts?.totalPages || 1;
@@ -7881,6 +8274,7 @@
               if (updateTasks.length > 0) {
                 await Promise.all(updateTasks);
               }
+              return isCurrent();
             } finally {
               App.history.locked = wasLocked;
             }
@@ -8052,7 +8446,7 @@
                 next = parseInt(val) - 1;
                 break;
             }
-            this.renderPage(next);
+            return this.renderPage(next);
           },
 
           updateNavUI: function () {
@@ -8133,40 +8527,67 @@
             } catch (e) {}
           },
 
-          syncFromProject: async function (meta) {
+          syncFromProject: async function (meta, opts = {}) {
+            const isCurrent = typeof opts.isCurrent === "function"
+              ? opts.isCurrent
+              : typeof meta?.__loadGuard === "function"
+                ? meta.__loadGuard
+                : () => true;
+            if (!isCurrent()) return false;
             if (meta && meta.sourceKind === "local" && meta.datasetId) {
               App.state.dataSource.currentSheet = meta.currentSheet || "";
+              let loaded = false;
               try {
-                const loaded = await this.loadLocalDataset(meta.datasetId, {
+                loaded = await this.loadLocalDataset(meta.datasetId, {
                   sheet: meta.currentSheet || "",
                   preserveIndex: true,
+                  fromProject: true,
+                  isCurrent,
                 });
-                if (!loaded) {
-                  this.close({ preserveCopyField: true, preserveBatch: true });
-                }
               } catch (e) {
+                if (!isCurrent()) return false;
                 console.error(e);
-                this.close({ preserveCopyField: true, preserveBatch: true });
+                this._lastLocalLoadFailure = this._lastLocalLoadFailure || "render";
               }
-              return;
+              // 过期恢复不得把原设计标记为数据源缺失、更新导航或弹错误提示。
+              if (!isCurrent()) return false;
+              if (!loaded) {
+                const reason = this._lastLocalLoadFailure || "missing";
+                // 不调用 close：保留 datasetId、文件名、字段绑定和 batch 状态，便于重连及再次保存。
+                this.markSourceUnavailable(meta, reason);
+                const name = meta.fileName || meta.datasetId;
+                Utils.toast(
+                  `关联数据源不可用：${name}（${this._unavailableReasonText(reason)}）。项目设计和字段绑定已保留，请重新关联数据源。`,
+                  "error",
+                );
+                return false;
+              }
+              if (!isCurrent()) return false;
+              this.updateNavUI();
+              return true;
             }
             if (!meta || !meta.fileHandleId) {
-	              this.close({ preserveCopyField: true, preserveBatch: true });
-              return;
+              await this.close({ preserveCopyField: true, preserveBatch: true });
+              return true;
             }
             const { fileHandleId, fileName, currentSheet } = meta;
             App.state.dataSource.currentSheet = currentSheet;
             try {
               const handle = await idbKeyval.get(fileHandleId);
+              if (!isCurrent()) return false;
               if (handle) {
-                await this.loadFromHandle(handle, fileHandleId);
-              } else {
-                Utils.toast(`无法找到关联文件: ${fileName}`, "error");
-	              this.close({ preserveCopyField: true, preserveBatch: true });
+                const loaded = await this.loadFromHandle(handle, fileHandleId, { isCurrent });
+                return isCurrent() && loaded;
               }
+              if (!isCurrent()) return false;
+              Utils.toast(`无法找到关联文件: ${fileName}`, "error");
+              await this.close({ preserveCopyField: true, preserveBatch: true });
+              return false;
             } catch (e) {
+              if (!isCurrent()) return false;
               console.error("DB Error", e);
-	            this.close({ preserveCopyField: true, preserveBatch: true });
+              await this.close({ preserveCopyField: true, preserveBatch: true });
+              return false;
             }
           },
           // 用历史记录里冻结的数据行替代外部文件：不读文件、不自动刷新，页数与内容与输出时一致
@@ -15131,9 +15552,10 @@
               delete json.overlayColor;
             }
 
+            // 裁剪标记等 excludeFromExport:false 的网格线已经在上面的 JSON 中；这里只补回被 Fabric 排除的纸面辅助线，避免重复绘制。
             const grids = App.canvas
               .getObjects()
-              .filter((o) => o.isGrid && !o.isCutLine)
+              .filter((o) => o.isGrid && !o.isCutLine && o.excludeFromExport)
               .map((o) => ({
                 ...o.toObject(["stroke", "strokeWidth", "strokeDashArray", "x1", "y1", "x2", "y2"]),
                 excludeFromExport: false,
@@ -15168,31 +15590,127 @@
             });
           },
 
-          _renderExportPages: async function (cb) {
-            const updateTasks = App.canvas.getObjects().map(async (o) => {
-              if (o.isDynamicDate && o.dateConfig) {
-                o.rawContent = Utils.formatDate(new Date(), null, o.dateConfig);
-                return App.content.render(o);
+          _captureOutputViewState: function () {
+            const objects = App.canvas.getObjects().filter((o) => !o.isGrid);
+            const active = App.canvas.getActiveObjects ? App.canvas.getActiveObjects() || [] : [];
+            const container = document.getElementById("scrollContainer");
+            const selection = active
+              .filter((o) => o && !o.isGrid)
+              .map((o) => ({
+                id: o.id || "",
+                templateObjectId: o.templateObjectId || "",
+                batchInstanceId: o.batchInstanceId || "",
+                index: objects.indexOf(o),
+              }));
+            return {
+              paperType: App.state.paperType,
+              labelMode: App.state.label.mode,
+              labelPreviewPage: App.state.label.previewPage || 0,
+              currentIndex: App.state.currentDataIndex || 0,
+              activePageIndex: App.batch.state.activePageIndex || 0,
+              zoom: Number(App.state.zoom),
+              vpt: Array.isArray(App.canvas.viewportTransform) ? App.canvas.viewportTransform.slice() : null,
+              scrollLeft: container ? container.scrollLeft : 0,
+              scrollTop: container ? container.scrollTop : 0,
+              hasUnsavedChanges: !!App.state.hasUnsavedChanges,
+              selection,
+            };
+          },
+
+          _restoreOutputSelection: function (records) {
+            const canvas = App.canvas;
+            canvas.discardActiveObject();
+            const objects = canvas.getObjects().filter((o) => !o.isGrid);
+            const picked = [];
+            (records || []).forEach((record) => {
+              let match = null;
+              if (record.batchInstanceId && record.templateObjectId) {
+                match = objects.find((o) => o.templateObjectId === record.templateObjectId && o.batchInstanceId === record.batchInstanceId);
               }
+              if (!match && record.id) match = objects.find((o) => o.id === record.id);
+              if (!match && record.templateObjectId) match = objects.find((o) => o.templateObjectId === record.templateObjectId);
+              if (!match && Number.isInteger(record.index) && record.index >= 0 && record.index < objects.length) match = objects[record.index];
+              if (match && !picked.includes(match)) picked.push(match);
             });
-            await Promise.all(updateTasks);
-            App.canvas.requestRenderAll();
-
-            const wasLabelDesign = App.state.paperType === "label" && App.state.label.mode === "design";
-            if (wasLabelDesign) {
-              App.label.enterPreview();
-              await new Promise((r) => setTimeout(r, 100));
+            if (picked.length === 1) {
+              canvas.setActiveObject(picked[0]);
+            } else if (picked.length > 1 && typeof fabric !== "undefined" && fabric.ActiveSelection) {
+              canvas.setActiveObject(new fabric.ActiveSelection(picked, { canvas }));
             }
-            const isLabelLayout = App.state.paperType === "label" && (wasLabelDesign || App.state.label.mode === "preview");
+            if (picked.length) {
+              if (App.ui && App.ui.updateInspector) App.ui.updateInspector();
+            }
+            canvas.requestRenderAll();
+          },
 
-            // 只渲染实际要输出的页：受“仅当前页”和“打印记录”选择影响
-            const pageIndices = App.dataSource.getOutputPageIndices();
-            const originalIndex = App.state.currentDataIndex;
-            const originalLabelPage = App.state.label.previewPage || 0;
-            const shouldRenderCurrent = !isLabelLayout && (pageIndices.length > 1 || pageIndices[0] !== originalIndex);
-            const { w, h } = App.state.currentPaper;
+          async _restoreOutputViewState(original) {
+            if (!original) return;
+            const isLabel = original.paperType === "label";
+            if (isLabel) {
+              if (original.labelMode === "design") {
+                // 单张标签模式会读取 previewPage 推算当前行，先还原页码再切回设计模式。
+                App.state.label.previewPage = original.labelPreviewPage;
+                if (App.state.paperType !== "label" || App.state.label.mode !== "design") {
+                  await App.label.enterDesign();
+                }
+              } else if (original.labelMode === "preview") {
+                App.state.label.previewPage = original.labelPreviewPage;
+                await App.label.renderPreview();
+              }
+            } else {
+              const isLabelPreview = App.state.paperType === "label" && App.state.label.mode === "preview";
+              if (!App.state.dataSource.isUnavailable && !isLabelPreview) {
+                const originalIndex = original.currentIndex;
+                const moved = (App.state.currentDataIndex || 0) !== originalIndex || (App.batch.state.activePageIndex || 0) !== original.activePageIndex;
+                if (moved) await App.dataSource.renderPage(originalIndex);
+              }
+            }
+            if (Number.isFinite(original.zoom) && Math.abs((Number(App.state.zoom) || 0) - original.zoom) > 1e-6) {
+              App.zoom.apply(original.zoom);
+            }
+            if (original.vpt) App.canvas.setViewportTransform(original.vpt.slice());
+            // autoFit 会用定时器微调滚动位置；等待它结束后再精确还原用户的滚动位置。
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            if (original.vpt) App.canvas.setViewportTransform(original.vpt.slice());
+            const container = document.getElementById("scrollContainer");
+            if (container) {
+              container.scrollLeft = original.scrollLeft;
+              container.scrollTop = original.scrollTop;
+            }
+            App.state.hasUnsavedChanges = original.hasUnsavedChanges;
+            this._restoreOutputSelection(original.selection);
+            App.canvas.requestRenderAll();
+          },
+
+          _renderExportPages: async function (cb) {
+            const original = this._captureOutputViewState();
             const results = [];
+            let pendingError = null;
             try {
+              if (App.state.dataSource.isUnavailable) {
+                throw new Error("关联数据源不可用，请先重新关联数据源后再输出");
+              }
+              const updateTasks = App.canvas.getObjects().map(async (o) => {
+                if (o.isDynamicDate && o.dateConfig) {
+                  o.rawContent = Utils.formatDate(new Date(), null, o.dateConfig);
+                  return App.content.render(o);
+                }
+              });
+              await Promise.all(updateTasks);
+              App.canvas.requestRenderAll();
+
+              const wasLabelDesign = original.paperType === "label" && original.labelMode === "design";
+              if (wasLabelDesign) {
+                App.label.enterPreview();
+                await new Promise((r) => setTimeout(r, 100));
+              }
+              const isLabelLayout = App.state.paperType === "label" && (wasLabelDesign || App.state.label.mode === "preview");
+
+              // 只渲染实际要输出的页：受“仅当前页”和“打印记录”选择影响
+              const pageIndices = App.dataSource.getOutputPageIndices();
+              const originalIndex = original.currentIndex;
+              const shouldRenderCurrent = !isLabelLayout && (pageIndices.length > 1 || pageIndices[0] !== originalIndex);
+              const { w, h } = App.state.currentPaper;
               for (let i = 0; i < pageIndices.length; i++) {
                 const pageIndex = pageIndices[i];
                 if (isLabelLayout) {
@@ -15208,17 +15726,19 @@
                 const result = await cb(i, pageIndices.length, { w, h });
                 if (result !== undefined) results.push(result);
               }
-              return results;
-            } finally {
-              if (isLabelLayout) {
-                if (App.state.label.previewPage !== originalLabelPage) {
-                  App.state.label.previewPage = originalLabelPage;
-                  await App.label.renderPreview();
-                }
-              } else if (shouldRenderCurrent) {
-                await App.dataSource.renderPage(originalIndex);
-              }
+            } catch (error) {
+              pendingError = error;
             }
+            try {
+              await this._restoreOutputViewState(original);
+            } catch (restoreError) {
+              console.error("恢复导出前的画布状态失败", restoreError);
+              pendingError = pendingError
+                ? new Error(pendingError.message + "；恢复画布状态失败：" + restoreError.message)
+                : restoreError;
+            }
+            if (pendingError) throw pendingError;
+            return results;
           },
 
           _downloadBlob: function (blob, fileName) {
@@ -15243,10 +15763,11 @@
 
           print: async function () {
             let historyEntry = null;
+            let printFrame = null;
             try {
               historyEntry = await App.printHistory.begin("print");
               const css = this._getFontCss() + " body { display: block !important; margin: 0; } @page { margin: 0; }";
-              const printFrame = this._createPrintIframe(css);
+              printFrame = this._createPrintIframe(css);
               const printDoc = printFrame.contentWindow.document;
               const { w, h } = App.state.currentPaper;
               App.printHistory.startCapture();
@@ -15265,6 +15786,12 @@
               App.printHistory.attachPrintLifecycle(printFrame, historyEntry);
             } catch (e) {
               console.error(e);
+              // 失败的打印不应留下半成品 iframe，也不能挡住当前画布。
+              if (printFrame) {
+                try {
+                  printFrame.remove();
+                } catch (cleanupError) {}
+              }
               Utils.toast("打印生成失败: " + e.message, "error");
               if (historyEntry) {
                 await App.printHistory.settle(historyEntry.id, "failed", { error: e.message });
@@ -15451,9 +15978,337 @@
             App.recent.add(fileName, snapshot, blob.size);
           },
 
-          loadProjectData: function (data, opts = {}) {
+          _projectFontFamilies: function (data) {
+            const families = new Set();
+            const visit = (obj) => {
+              if (!obj || typeof obj !== "object") return;
+              if (["i-text", "textbox", "text", "i-text"].includes(obj.type) && obj.fontFamily) families.add(obj.fontFamily);
+              if (obj.isTable && obj.tableData && Array.isArray(obj.tableData.cells)) {
+                obj.tableData.cells.flat().forEach((cell) => {
+                  if (cell && cell.fontFamily) families.add(cell.fontFamily);
+                });
+              }
+              if (Array.isArray(obj.objects)) obj.objects.forEach(visit);
+            };
+            (data?.canvasData?.objects || []).forEach(visit);
+            (data?.batch?.templateData?.objects || []).forEach(visit);
+            return families;
+          },
+
+          // 变量绑定的图片在保存时会主动去掉临时的 blob: 地址；恢复时用占位图承接，随后由数据源加载真实图片。
+          _fillImagePlaceholders: function (objects) {
+            let changed = false;
+            const pixel = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+            const visit = (obj) => {
+              if (!obj || typeof obj !== "object") return;
+              if (obj.type === "image" && obj.dataBinding?.type === "variable" && obj.src === "") {
+                obj.src = pixel;
+                changed = true;
+              }
+              if (Array.isArray(obj.objects)) obj.objects.forEach(visit);
+            };
+            (objects || []).forEach(visit);
+            return changed;
+          },
+
+          _validateEnlivenedTree: function (sourceObjects, enlivenedObjects) {
+            sourceObjects.forEach((source, index) => {
+              const obj = enlivenedObjects[index];
+              if (!obj) throw new Error("项目中的第 " + (index + 1) + " 个对象无法恢复");
+              if (source.type === "group" && Array.isArray(source.objects)) {
+                const children = Array.isArray(obj._objects) ? obj._objects : [];
+                if (children.length < source.objects.length) throw new Error("组合对象内有内容无法恢复");
+                this._validateEnlivenedTree(source.objects, children);
+              }
+            });
+          },
+
+          _preflightCanvasData: async function (canvasData, options = {}) {
+            const sourceObjects = canvasData?.objects || [];
+            const failed = [];
+            let enlivened = [];
+            try {
+              enlivened = await new Promise((resolve, reject) => {
+                let called = false;
+                let timer = null;
+                const finish = (value) => {
+                  if (called) return;
+                  called = true;
+                  if (timer) clearTimeout(timer);
+                  resolve(value);
+                };
+                timer = setTimeout(() => {
+                  if (called) return;
+                  called = true;
+                  reject(new Error("对象或图片加载超时"));
+                }, options.timeoutMs || 15000);
+                try {
+                  fabric.util.enlivenObjects(
+                    sourceObjects,
+                    (objects) => finish(Array.isArray(objects) ? objects : []),
+                    "fabric",
+                    (source, object, error) => {
+                      if (error) {
+                        failed.push({
+                          type: source?.type || "画布",
+                          message: error?.message || String(error || "恢复失败"),
+                        });
+                      }
+                    },
+                  );
+                } catch (error) {
+                  if (called) return;
+                  called = true;
+                  if (timer) clearTimeout(timer);
+                  reject(error);
+                }
+              });
+            } catch (error) {
+              throw new Error("无法恢复项目对象：" + (error?.message || error));
+            }
+            if (failed.length) {
+              const first = failed[0];
+              throw new Error("无法恢复" + first.type + "对象：" + first.message);
+            }
+            if (enlivened.length !== sourceObjects.length) throw new Error("部分项目对象无法恢复，已取消加载");
+            this._validateEnlivenedTree(sourceObjects, enlivened);
+            if (!options.skipFontValidation) {
+              const families = this._projectFontFamilies({ canvasData });
+              for (const family of families) {
+                if (family !== "SourceHanSansCN" && family !== "SourceHanSerifCN-Bold") continue;
+                try {
+                  await App.fontManager.ensureBundledFont(family, { strict: true });
+                } catch (error) {
+                  throw new Error("字体 " + family + " 加载失败：" + (error?.message || "资源不可用"));
+                }
+              }
+            }
+          },
+
+          // 在改动当前画布、设置或数据源之前，完成结构检查、对象恢复、图片与内置字体预检。
+          _prepareProjectData: async function (data, options = {}) {
+            if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("文件内容不是有效的项目对象");
+            let work;
+            try {
+              work = JSON.parse(JSON.stringify(data));
+            } catch (error) {
+              throw new Error("项目数据无法解析或包含无效内容");
+            }
+            const optionalObjects = [
+              ["settings", "项目设置"],
+              ["dataSource", "数据源信息"],
+              ["frozenData", "冻结数据"],
+              ["previewData", "当前页预览"],
+              ["batch", "批量页面"],
+            ];
+            optionalObjects.forEach(([key, label]) => {
+              const value = work[key];
+              if (value !== undefined && value !== null && (typeof value !== "object" || Array.isArray(value))) {
+                throw new Error(label + "格式无效");
+              }
+            });
+            if (work.batch && work.batch.templateData !== undefined && work.batch.templateData !== null) {
+              const template = work.batch.templateData;
+              if (typeof template !== "object" || Array.isArray(template) || !Array.isArray(template.objects)) {
+                throw new Error("批量页面模板格式无效");
+              }
+            }
+            const validateObjectList = (objects, label) => {
+              objects.forEach((obj, index) => {
+                if (!obj || typeof obj !== "object" || Array.isArray(obj) || typeof obj.type !== "string" || !obj.type) {
+                  throw new Error(label + "第 " + (index + 1) + " 个对象缺少类型，无法恢复");
+                }
+              });
+            };
+            if (work.canvasData !== undefined && work.canvasData !== null) {
+              if (typeof work.canvasData !== "object" || Array.isArray(work.canvasData) || !Array.isArray(work.canvasData.objects)) {
+                throw new Error("画布缺少有效的对象列表");
+              }
+              validateObjectList(work.canvasData.objects, "画布");
+              this._fillImagePlaceholders(work.canvasData.objects);
+              await this._preflightCanvasData(work.canvasData, options);
+            }
+            if (work.batch?.templateData?.objects) {
+              validateObjectList(work.batch.templateData.objects, "批量模板");
+              this._fillImagePlaceholders(work.batch.templateData.objects);
+              await this._preflightCanvasData({ objects: work.batch.templateData.objects }, options);
+            }
+            if (work.previewData !== undefined && work.previewData !== null) {
+              if (typeof work.previewData !== "object" || Array.isArray(work.previewData) || !Array.isArray(work.previewData.objects)) {
+                throw new Error("当前页预览缺少有效的对象列表");
+              }
+              validateObjectList(work.previewData.objects, "当前页预览");
+              this._fillImagePlaceholders(work.previewData.objects);
+              await this._preflightCanvasData(work.previewData, { skipFontValidation: true });
+            }
+            return work;
+          },
+
+          _captureHistoryState: function () {
+            const h = App.history;
+            const copy = (value) => JSON.parse(JSON.stringify(value || []));
+            const state = {
+              stacks: Object.create(null),
+              stackSizesByKey: Object.create(null),
+              totalsByKey: Object.create(null),
+              indicesByKey: Object.create(null),
+              activeKey: h.activeKey,
+              index: h.index,
+              stack: copy(h.stack),
+              stackSizes: copy(h.stackSizes),
+              totalBytes: h.totalBytes,
+              locked: !!h.locked,
+            };
+            Object.keys(h.stacks || {}).forEach((key) => {
+              state.stacks[key] = copy(h.stacks[key]);
+              state.stackSizesByKey[key] = copy(h.stackSizesByKey?.[key]);
+              state.totalsByKey[key] = h.totalsByKey?.[key] || 0;
+              state.indicesByKey[key] = h.indicesByKey?.[key] ?? -1;
+            });
+            return state;
+          },
+
+          _restoreHistoryState: function (state) {
+            if (!state) return;
+            const h = App.history;
+            const copy = (value) => JSON.parse(JSON.stringify(value || []));
+            h.stacks = Object.create(null);
+            h.stackSizesByKey = Object.create(null);
+            h.totalsByKey = Object.create(null);
+            h.indicesByKey = Object.create(null);
+            Object.keys(state.stacks || {}).forEach((key) => {
+              h.stacks[key] = copy(state.stacks[key]);
+              h.stackSizesByKey[key] = copy(state.stackSizesByKey[key]);
+              h.totalsByKey[key] = state.totalsByKey[key] || 0;
+              h.indicesByKey[key] = state.indicesByKey[key] ?? -1;
+            });
+            h.activeKey = state.activeKey;
+            h.stack = copy(state.stack);
+            h.stackSizes = copy(state.stackSizes);
+            h.totalBytes = state.totalBytes || 0;
+            h.index = state.index;
+            h.locked = false;
+            h.updateUI();
+          },
+
+          // 事务式加载：先预检和备份；应用失败时回滚到加载前的设计、历史栈和数据源状态。
+          loadProjectData: async function (data, opts = {}) {
+            const prefix = opts.errorPrefix || "项目加载失败";
+            const failToast = (text) => Utils.toast(text, "error");
+            let prepared;
+            try {
+              prepared = await this._prepareProjectData(data);
+            } catch (error) {
+              console.error("项目预检失败", error);
+              this.lastLoadError = error?.message || String(error);
+              App.ui.hideLoading();
+              failToast(prefix + "，当前设计已保留：" + this.lastLoadError);
+              return false;
+            }
+
+            const draftBackup = {
+              sessionId: App.draft._sessionId,
+              suspended: App.draft._suspended,
+              hasPending: App.draft.hasPending,
+              lastSavedAt: App.draft.lastSavedAt,
+            };
+            const unsavedBackup = !!App.state.hasUnsavedChanges;
+            const historyBackup = this._captureHistoryState();
+            let backup;
+            try {
+              backup = App.project.buildSnapshot({ includeDataSource: true });
+              backup.draftSessionId = draftBackup.sessionId || null;
+            } catch (error) {
+              console.error("无法为当前设计创建回滚快照", error);
+              this.lastLoadError = error?.message || String(error);
+              App.ui.hideLoading();
+              failToast(prefix + "，当前设计已保留：无法创建回滚快照");
+              return false;
+            }
+
+            const token = {};
+            this._loadToken = token;
+            let timeoutId = null;
+            try {
+              const applyPromise = this._applyProjectData(prepared, { ...opts, loadToken: token });
+              const timeoutPromise = new Promise((resolve, reject) => {
+                timeoutId = setTimeout(() => reject(new Error("加载超时，部分对象可能未能恢复")), opts.timeoutMs || 30000);
+              });
+              await Promise.race([applyPromise, timeoutPromise]);
+              clearTimeout(timeoutId);
+              timeoutId = null;
+              this.lastLoadError = "";
+              return true;
+            } catch (error) {
+              if (timeoutId) clearTimeout(timeoutId);
+              console.error("项目加载失败，正在恢复原设计", error);
+              this.lastLoadError = error?.message || String(error);
+              if (this._loadToken === token) this._loadToken = null;
+              // 释放已过期加载遗留的批量实例 busy 标记，允许回滚载入原始实例。
+              if (App.batch._loading && typeof App.batch._loadingGuard === "function" && !App.batch._loadingGuard()) {
+                App.batch._loading = false;
+                App.batch._loadingGuard = null;
+              }
+              let restored = false;
+              let restoreError = null;
+              let rollbackToken = null;
+              try {
+                const rollbackData = await this._prepareProjectData(backup, { skipFontValidation: true });
+                rollbackToken = {};
+                this._loadToken = rollbackToken;
+                await this._applyProjectData(rollbackData, {
+                  markUnsaved: unsavedBackup,
+                  preserveDraftSession: true,
+                  suppressToast: true,
+                  loadToken: rollbackToken,
+                });
+                restored = true;
+              } catch (errorDuringRestore) {
+                restoreError = errorDuringRestore;
+                console.error("恢复原设计失败", errorDuringRestore);
+              }
+              if (rollbackToken && this._loadToken === rollbackToken) this._loadToken = null;
+              if (restored) {
+                this._restoreHistoryState(historyBackup);
+                App.state.hasUnsavedChanges = unsavedBackup;
+                App.draft._sessionId = draftBackup.sessionId;
+                App.draft.hasPending = draftBackup.hasPending;
+                App.draft.lastSavedAt = draftBackup.lastSavedAt;
+                App.draft._setSaveStatus?.();
+                if (draftBackup.hasPending) App.draft.schedule();
+                if (draftBackup.suspended) App.draft.suspend();
+              } else {
+                App.draft.resume();
+                if (restoreError) console.error("回滚异常详情", restoreError);
+              }
+              App.ui.hideLoading();
+              failToast(
+                prefix +
+                  "，" +
+                  (restored ? "当前设计已保留" : "原设计恢复失败，请重新打开已保存的项目文件") +
+                  "：" +
+                  this.lastLoadError,
+              );
+              return false;
+            }
+          },
+
+          _applyProjectData: function (data, opts = {}) {
             // 返回 Promise，便于调用方（例如打印历史“重做”）等待画布加载完成
-            return new Promise((resolve) => {
+            return new Promise(async (resolve, reject) => {
+            const token = opts.loadToken;
+            let finished = false;
+            const isCurrent = () => !token || this._loadToken === token;
+            const fail = (error) => {
+              if (finished) return;
+              finished = true;
+              console.error(error);
+              App.paper._suspendRender = false;
+              App.canvas.renderOnAddRemove = true;
+              App.history.locked = false;
+              App.dataSource.cancelBindingRefresh();
+              reject(error);
+            };
             App.formatPainter.exit();
             App.draft.suspend();
             App.dataSource.cancelBindingRefresh();
@@ -15550,8 +16405,17 @@
 	              if (data.frozenData) {
 	                App.dataSource.loadFrozen(data.frozenData);
 	              } else {
-	                App.dataSource.syncFromProject(data.dataSource);
+	                // 把守卫也挂到元数据上：即使异步封装只转发 meta、丢失第二个参数，内部恢复仍能识别自己已经过期。
+	                if (data.dataSource && typeof data.dataSource === "object") {
+	                  Object.defineProperty(data.dataSource, "__loadGuard", { value: isCurrent, configurable: true, writable: true });
+	                }
+	                await App.dataSource.syncFromProject(data.dataSource, { isCurrent });
+	                // 数据源恢复可能在超时/回滚之后才结束；过期的异步恢复不得继续改纸张、数据源或画布。
+	                if (finished || !isCurrent()) return;
 	              }
+              if (finished || !isCurrent()) return;
+              // 本地数据源缺失时优先恢复保存前的当前页渲染快照；不调用 renderPage，以免用空字段覆盖绑定。
+              const hasPreviewForMissing = !!(App.state.dataSource.isUnavailable && data.previewData && Array.isArray(data.previewData.objects));
               const imgDirId = (data.frozenData && data.frozenData.imgDirId) || (data.dataSource && data.dataSource.imgDirId);
               if (imgDirId) {
                 App.dataSource.restoreImageDir(imgDirId);
@@ -15561,6 +16425,8 @@
               App.paper._suspendRender = false;
               App.canvas.clear();
               const done = async () => {
+                if (finished || !isCurrent()) return;
+                try {
                 if (App.state.paperType === "label") {
                   App.state.label.mode = "design";
                   App.state.label.designContent = null;
@@ -15599,70 +16465,100 @@
                   }
                 });
                 if (fontFamilies.size) {
-                  Promise.all([...fontFamilies].map((f) => App.fontManager.ensureBundledFont(f))).then(() =>
-                    App.canvas.requestRenderAll(),
-                  );
+                  Promise.all([...fontFamilies].map((f) => App.fontManager.ensureBundledFont(f))).then(() => {
+                    if (isCurrent()) App.canvas.requestRenderAll();
+                  });
                 }
                 // 冻结数据记录恢复后直接展示当前页的实际内容（不读取外部文件）
                 if (data.frozenData && App.state.dataSource.isActive && App.state.paperType !== "label") {
                   try {
-                    await App.dataSource.renderPage(App.state.currentDataIndex || 0);
+                    await App.dataSource.renderPage(App.state.currentDataIndex || 0, { isCurrent });
                   } catch (e) {
                     console.warn("恢复冻结数据失败", e);
+                  }
+                  if (!isCurrent()) return;
+                }
+                if (App.batch.state.templateData && App.state.paperType !== "label") {
+                  const batchState = App.batch.state;
+                  const savedActiveId = App.batch._restoreInstanceId;
+                  const target = batchState.instances.find((item) => item.id === savedActiveId) || App.batch.instanceForPage(App.state.currentDataIndex || 0) || App.batch.instanceForPage(batchState.activePageIndex || 0);
+                  if (target) {
+                    if (hasPreviewForMissing) {
+                      // 预览快照已经是保存前解析后的当前页；把它作为该实例的基线，后续仅本页编辑继续写入同一实例覆盖。
+                      batchState.activeInstanceId = target.id;
+                      batchState.activePageIndex = Number.isInteger(target.source?.itemIndex) ? target.source.itemIndex : batchState.activePageIndex || 0;
+                      App.state.currentDataIndex = batchState.activePageIndex;
+                      target._baseline = App.batch._canvasJson();
+                      App.batch._restoreInstanceId = "";
+                      App.ui.updateLayerList();
+                      App.ui.updateInspector();
+                      App.batch.updateUI();
+                      App.dataSource.updateNavUI();
+                    } else if (!data.frozenData) {
+                      await App.batch.loadInstance(target, { isCurrent });
+                      if (!isCurrent()) return;
+                      App.batch._restoreInstanceId = "";
+                    }
                   }
                 }
                 let migrated = false;
                 if (App.state.batch.pendingLegacy) {
                   App.ui.hideLoading();
                   const choice = await App.batch.promptLegacyMigration();
+                  if (!isCurrent()) return;
                   migrated = await App.batch.resolveLegacyMigration(choice);
+                  if (!isCurrent()) return;
                 }
+                if (finished || !isCurrent()) return;
                 App.history.reset();
                 App.state.hasUnsavedChanges = !!opts.markUnsaved || !!migrated;
                 App.canvas.renderOnAddRemove = true;
                 App.canvas.requestRenderAll();
                 App.dataSource.cancelBindingRefresh();
                 App.ui.hideLoading();
-                Utils.toast(migrated ? "旧版页面覆盖已迁移为模板优先模式" : "项目加载成功");
+                if (!opts.suppressToast) Utils.toast(migrated ? "旧版页面覆盖已迁移为模板优先模式" : "项目加载成功");
                 App.draft.beginSession(data.draftSessionId || null);
                 App.draft.resume();
                 if (migrated) App.draft.schedule();
-                resolve();
+                if (finished || !isCurrent()) return;
+                finished = true;
+                resolve(true);
+                } catch (error) {
+                  fail(error);
+                }
               };
-              data.canvasData ? App.canvas.loadFromJSON(data.canvasData, done) : done();
+              const canvasToLoad = hasPreviewForMissing ? data.previewData : data.canvasData;
+              canvasToLoad ? App.canvas.loadFromJSON(canvasToLoad, done) : done();
             } catch (e) {
-              console.error(e);
-              App.paper._suspendRender = false;
-              App.canvas.renderOnAddRemove = true;
-              App.history.locked = false;
-              App.dataSource.cancelBindingRefresh();
-              Utils.toast("数据解析异常: " + e.message, "error");
-              App.ui.hideLoading();
-              App.draft.resume();
-              resolve();
+              fail(e);
             }
             });
           },
 
           loadProject: async function (file) {
-            if (!file) return;
+            if (!file) return false;
             App.ui.showLoading("打开中...");
+            let data;
             try {
-              const data = JSON.parse(await file.text());
-              await this.loadProjectData(data);
-              // 最近项目会在打开结果完成绘制后再持久化，避免大文件写入阻塞拖拽。
-              const remember = () => App.recent.add(file.name, data, file.size);
-              if ("requestIdleCallback" in window) {
-                window.requestIdleCallback(remember, { timeout: 2000 });
-              } else {
-                setTimeout(remember, 0);
-              }
+              data = JSON.parse(await file.text());
             } catch (error) {
               console.error("打开项目失败", error);
-              Utils.toast("文件格式错误", "error");
-            } finally {
+              this.lastLoadError = "文件不是有效的 JSON 格式";
+              Utils.toast("项目加载失败，当前设计已保留：文件不是有效的 JSON 格式", "error");
               App.ui.hideLoading();
+              return false;
             }
+            const ok = await this.loadProjectData(data);
+            App.ui.hideLoading();
+            if (!ok) return false;
+            // 最近项目只在打开成功后记录，避免把无法恢复的项目写进最近列表。
+            const remember = () => App.recent.add(file.name, data, file.size);
+            if ("requestIdleCallback" in window) {
+              window.requestIdleCallback(remember, { timeout: 2000 });
+            } else {
+              setTimeout(remember, 0);
+            }
+            return true;
           },
 
           copy: function () {
@@ -15915,45 +16811,66 @@
             this.updateToggleButtonUI();
           },
 
-          enterDesign: function () {
+          enterDesign: async function () {
             App.formatPainter.exit();
             App.state.label.mode = "design";
-            if (App.state.label.designContent) {
-              App.canvas.loadFromJSON(App.state.label.designContent, () => {
-                App.canvas.forEachObject((o) => {
-                  o.selectable = true;
-                  o.evented = true;
-                  o.setCoords();
+            // 设计态只编辑单个标签母版，不参与预览页的批量实例/历史；否则载入设计稿会被误当成模板新增对象。
+            App.batch.state.activeInstanceId = "";
+            App.batch._restoreInstanceId = "";
+            const wasLocked = App.history.locked;
+            App.history.locked = true;
+            try {
+              if (App.state.label.designContent) {
+                await new Promise((resolve) => {
+                  App.canvas.loadFromJSON(App.state.label.designContent, () => {
+                    App.canvas.forEachObject((o) => {
+                      o.selectable = true;
+                      o.evented = true;
+                      o.setCoords();
+                    });
+                    App.paper.updateSize();
+                    this.updateToggleButtonUI();
+                    App.ui.updateLayerList();
+                    const isSingleMode = document.getElementById("fitLabelSize")?.checked;
+                    if (isSingleMode) {
+                      const page = App.state.label.previewPage || 0;
+                      const ds = App.state.dataSource;
+                      if (ds.isActive && page < ds.data.length) {
+                        App.state.currentDataIndex = page;
+                      }
+                    }
+                    resolve();
+                  });
                 });
+                await App.dataSource.renderPage(App.state.currentDataIndex);
+              } else {
                 App.paper.updateSize();
                 this.updateToggleButtonUI();
+                await App.dataSource.renderPage(App.state.currentDataIndex);
                 App.ui.updateLayerList();
-                const isSingleMode = document.getElementById("fitLabelSize")?.checked;
-                if (isSingleMode) {
-                  const page = App.state.label.previewPage || 0;
-                  const ds = App.state.dataSource;
-                  if (ds.isActive && page < ds.data.length) {
-                    App.state.currentDataIndex = page;
-                  }
-                }
-
-                App.dataSource.renderPage(App.state.currentDataIndex);
-              });
-            } else {
-              App.paper.updateSize();
-              this.updateToggleButtonUI();
-              App.dataSource.renderPage(App.state.currentDataIndex);
-              App.ui.updateLayerList();
+              }
+            } finally {
+              App.history.locked = wasLocked;
             }
           },
-	          renderPreview: function () {
-	            if (this._renderPromise) return this._renderPromise;
-	            this._renderPromise = this._renderPreviewNow();
-	            return this._renderPromise.finally(() => {
-	              this._renderPromise = null;
-	            });
+	          renderPreview: function (opts = {}) {
+              const isCurrent = typeof opts.isCurrent === "function" ? opts.isCurrent : () => true;
+              if (!isCurrent()) return Promise.resolve(false);
+              // 已被新生命周期取代的旧排版任务不能让回滚或新加载复用其 Promise。
+              if (this._renderPromise && !(this._renderGuard && !this._renderGuard())) return this._renderPromise;
+              this._renderGuard = isCurrent;
+              const promise = this._renderPreviewNow({ isCurrent });
+              this._renderPromise = promise;
+              return promise.finally(() => {
+                if (this._renderPromise === promise) {
+                  this._renderPromise = null;
+                  this._renderGuard = null;
+                }
+              });
 	          },
-	          _renderPreviewNow: async function () {
+	          _renderPreviewNow: async function (opts = {}) {
+              const isCurrent = typeof opts.isCurrent === "function" ? opts.isCurrent : () => true;
+              if (!isCurrent()) return false;
             const wasHistoryLocked = App.history.locked;
             App.history.locked = true;
 	            App.batch._rendering = true;
@@ -15964,7 +16881,7 @@
               App.canvas.setBackgroundColor(cfg.paperBgColor || "#ffffff");
               App.canvas.backgroundImage = null;
               const designJSON = App.state.label.designContent;
-              if (!designJSON) return;
+              if (!designJSON) return false;
               const labelW = Utils.mm2px(cfg.labelWidth);
               const labelH = Utils.mm2px(cfg.labelHeight);
               const gapH = Utils.mm2px(cfg.labelGapH);
@@ -15994,7 +16911,8 @@
                   await this._cloneDesignTo(designJSON, currentX, currentY, item.rowIndex, currentPage, totalPages, serialContext, {
                     copyIndex: item.copyIndex,
                     copies: item.copies,
-                  });
+                  }, { isCurrent });
+                  if (!isCurrent()) return false;
                   drawnCount++;
                 }
               }
@@ -16031,15 +16949,22 @@
               }
 
               App.dataSource.updateNavUI(currentPage, totalPages, true);
+              return true;
             } finally {
-              App.canvas.renderOnAddRemove = true;
-              App.canvas.requestRenderAll();
-              App.history.locked = wasHistoryLocked;
-	              App.batch._rendering = false;
+              // 只有仍拥有本次排版的所有权才恢复共享状态；过期任务不能覆盖回滚后的画布标志。
+              if (this._renderGuard === isCurrent) {
+                App.canvas.renderOnAddRemove = true;
+                App.canvas.requestRenderAll();
+                App.history.locked = wasHistoryLocked;
+                App.batch._rendering = false;
+                this._renderGuard = null;
+              }
             }
           },
 
-          _cloneDesignTo: function (json, x, y, dataIndex, currentPage, totalPages, serialContext, copyInfo) {
+          _cloneDesignTo: function (json, x, y, dataIndex, currentPage, totalPages, serialContext, copyInfo, opts = {}) {
+            const isCurrent = typeof opts.isCurrent === "function" ? opts.isCurrent : () => true;
+            if (!isCurrent()) return Promise.resolve(false);
             const copy = copyInfo || { copyIndex: 0, copies: 1 };
             return new Promise(async (resolve) => {
 	              const instance = App.batch.instanceForLabel(dataIndex, copy.copyIndex, currentPage, totalPages);
@@ -16047,7 +16972,7 @@
               if (json.backgroundImage) {
                 await new Promise((r) => {
                   fabric.Image.fromObject(json.backgroundImage, (img) => {
-                    if (img) {
+                    if (img && isCurrent()) {
                       img.left += x;
                       img.top += y;
                       img.set({
@@ -16197,10 +17122,11 @@
 	                      lockScalingY: true,
 	                    });
 	                  }
+                  if (!isCurrent()) return;
                   App.canvas.add(o);
                 });
                 await Promise.all(processing);
-                resolve();
+                resolve(isCurrent());
               });
             });
           },
