@@ -4532,6 +4532,7 @@
             done: "已完成",
             unknown: "未确认",
             failed: "失败",
+            cancelled: "已取消",
           },
           _list: [],
           _chain: null,
@@ -14514,14 +14515,52 @@
             App.canvas.requestRenderAll();
             App.history.saveState();
           },
-          showLoading: (m) => {
+          showLoading: (m, options = {}) => {
             const el = document.getElementById("loadingOverlay");
-            if (el) {
-              el.querySelector("p").innerText = m;
-              el.classList.remove("hidden");
+            if (!el) return;
+            const textEl = document.getElementById("loadingText") || el.querySelector("p");
+            if (textEl) textEl.innerText = m || "";
+            const progressEl = el.querySelector("#loadingProgress");
+            const progressText = el.querySelector("#loadingProgressText");
+            const progressBar = el.querySelector("#loadingProgressBar");
+            if (progressEl && progressText && progressBar) {
+              const info = PaperStudioPure.computeTaskProgress(options?.progress?.done, options?.progress?.total, options?.progress?.unit);
+              if (info.determinate) {
+                progressEl.classList.remove("hidden");
+                progressText.innerText = info.text;
+                progressBar.style.width = `${info.percent}%`;
+              } else {
+                progressEl.classList.add("hidden");
+                progressText.innerText = "";
+                progressBar.style.width = "0%";
+              }
+            }
+            const cancelBtn = el.querySelector("#loadingCancelBtn");
+            if (cancelBtn) {
+              if (options?.cancellable && typeof options.onCancel === "function") {
+                cancelBtn.classList.remove("hidden");
+                cancelBtn.disabled = false;
+                cancelBtn.innerText = "取消";
+                cancelBtn.onclick = options.onCancel;
+              } else {
+                cancelBtn.classList.add("hidden");
+                cancelBtn.onclick = null;
+                cancelBtn.disabled = false;
+              }
+            }
+            el.classList.remove("hidden");
+          },
+          hideLoading: () => {
+            const el = document.getElementById("loadingOverlay");
+            if (!el) return;
+            el.classList.add("hidden");
+            el.querySelector("#loadingProgress")?.classList.add("hidden");
+            const cancelBtn = el.querySelector("#loadingCancelBtn");
+            if (cancelBtn) {
+              cancelBtn.onclick = null;
+              cancelBtn.disabled = false;
             }
           },
-          hideLoading: () => document.getElementById("loadingOverlay")?.classList.add("hidden"),
           toggleFullScreen: () => (!document.fullscreenElement ? document.documentElement.requestFullscreen() : document.exitFullscreen()),
           showModal: (id) => {
             const el = document.getElementById(id);
@@ -15592,6 +15631,68 @@
 
         // --- IO (导入/导出) ---
         io: {
+          // 轻量输出任务状态：idle / running / cancelling / completed / failed / cancelled
+          _outputTask: null,
+          getOutputTaskState: function () {
+            const task = this._outputTask;
+            if (!task) return { status: "idle", kind: null, done: 0, total: 0 };
+            return { status: task.status, kind: task.kind, done: task.done, total: task.total };
+          },
+          _beginOutputTask: function (kind) {
+            const active = this._outputTask;
+            if (active && (active.status === "running" || active.status === "cancelling")) return null;
+            const task = { kind, status: "running", cancelRequested: false, done: 0, total: 0, progressKey: "" };
+            this._outputTask = task;
+            return task;
+          },
+          _finishOutputTask: function (task, status) {
+            if (!task || this._outputTask !== task) return;
+            task.status = status;
+          },
+          _isOutputCancellation: function (error) {
+            return !!(error && error.isOutputCancellation);
+          },
+          _outputCancelledError: function () {
+            const error = new Error("已取消输出");
+            error.name = "OutputCancelledError";
+            error.isOutputCancellation = true;
+            return error;
+          },
+          requestCancelOutput: function () {
+            const task = this._outputTask;
+            if (!task || (task.status !== "running" && task.status !== "cancelling")) return false;
+            task.cancelRequested = true;
+            task.status = "cancelling";
+            task.progressKey = "";
+            if (App.ui && App.ui.showLoading) {
+              App.ui.showLoading("正在取消输出...", {
+                progress: task.total > 0 ? { done: task.done, total: task.total, unit: "页" } : null,
+              });
+            }
+            return true;
+          },
+          _showOutputProgress: function (task, label, done, total) {
+            if (!task) return;
+            task.done = done;
+            task.total = total;
+            const key = `${label}|${done}|${total}|${task.status}`;
+            if (task.progressKey === key) return;
+            task.progressKey = key;
+            if (App.ui && App.ui.showLoading) {
+              App.ui.showLoading(label, {
+                progress: total > 0 ? { done, total, unit: "页" } : null,
+                cancellable: task.status === "running",
+                onCancel: task.status === "running" ? () => App.io.requestCancelOutput() : null,
+              });
+            }
+          },
+          _outputCancelGuard: function (task) {
+            const active = task || this._outputTask;
+            if (active && active.cancelRequested) throw this._outputCancelledError();
+          },
+          _notifyBusyOutput: function () {
+            Utils.toast("已有输出任务正在进行，请稍候或先取消", "info");
+          },
           _getFontCss: () =>
             [...document.styleSheets]
               .flatMap((s) => {
@@ -15779,7 +15880,10 @@
             App.canvas.requestRenderAll();
           },
 
-          _renderExportPages: async function (cb) {
+          _renderExportPages: async function (cb, opts = {}) {
+            const task = opts.task || null;
+            const label = opts.label || "正在生成输出内容";
+            this._outputCancelGuard(task);
             const original = this._captureOutputViewState();
             const results = [];
             let pendingError = null;
@@ -15809,6 +15913,8 @@
               const shouldRenderCurrent = !isLabelLayout && (pageIndices.length > 1 || pageIndices[0] !== originalIndex);
               const { w, h } = App.state.currentPaper;
               for (let i = 0; i < pageIndices.length; i++) {
+                this._outputCancelGuard(task);
+                this._showOutputProgress(task, label, i, pageIndices.length);
                 const pageIndex = pageIndices[i];
                 if (isLabelLayout) {
                   App.state.label.previewPage = pageIndex;
@@ -15820,9 +15926,14 @@
                 // 该页渲染完成后立刻采集内容索引，整批输出都能被检索到
                 await App.printHistory.captureCurrentCanvas();
 
+                this._outputCancelGuard(task);
                 const result = await cb(i, pageIndices.length, { w, h });
+                this._showOutputProgress(task, label, i + 1, pageIndices.length);
                 if (result !== undefined) results.push(result);
+                // 让出主线程，使取消按钮点击能与下一页渲染交错执行
+                await new Promise((resolve) => setTimeout(resolve, 0));
               }
+              this._outputCancelGuard(task);
             } catch (error) {
               pendingError = error;
             }
@@ -15830,9 +15941,10 @@
               await this._restoreOutputViewState(original);
             } catch (restoreError) {
               console.error("恢复导出前的画布状态失败", restoreError);
-              pendingError = pendingError
-                ? new Error(pendingError.message + "；恢复画布状态失败：" + restoreError.message)
-                : restoreError;
+              if (!pendingError) pendingError = restoreError;
+              else if (!this._isOutputCancellation(pendingError)) {
+                pendingError = new Error(pendingError.message + "；恢复画布状态失败：" + restoreError.message);
+              }
             }
             if (pendingError) throw pendingError;
             return results;
@@ -15859,9 +15971,16 @@
           },
 
           print: async function () {
+            const task = this._beginOutputTask("print");
+            if (!task) return this._notifyBusyOutput();
             let historyEntry = null;
             let printFrame = null;
+            let status = "failed";
             try {
+              App.ui.showLoading("正在准备打印内容...", {
+                cancellable: true,
+                onCancel: () => this.requestCancelOutput(),
+              });
               historyEntry = await App.printHistory.begin("print");
               const css = this._getFontCss() + " body { display: block !important; margin: 0; } @page { margin: 0; }";
               printFrame = this._createPrintIframe(css);
@@ -15873,7 +15992,7 @@
                 const svg = this._pageSVG(vC);
                 vC.dispose();
                 this._appendPrintPage(printDoc, svg, w, h);
-              });
+              }, { task, label: "正在生成打印内容" });
               await App.printHistory.endCapture(historyEntry && historyEntry.id);
 
               await new Promise((resolve) => {
@@ -15881,28 +16000,41 @@
               });
               printFrame.contentWindow.print();
               App.printHistory.attachPrintLifecycle(printFrame, historyEntry);
+              status = "completed";
             } catch (e) {
-              console.error(e);
               // 失败的打印不应留下半成品 iframe，也不能挡住当前画布。
               if (printFrame) {
                 try {
                   printFrame.remove();
                 } catch (cleanupError) {}
               }
-              Utils.toast("打印生成失败: " + e.message, "error");
-              if (historyEntry) {
-                await App.printHistory.settle(historyEntry.id, "failed", { error: e.message });
+              if (this._isOutputCancellation(e)) {
+                status = "cancelled";
+                Utils.toast("已取消打印内容生成，当前设计已保留");
+                if (historyEntry) await App.printHistory.settle(historyEntry.id, "cancelled");
+                else await App.printHistory.log("print", { status: "cancelled" });
               } else {
-                await App.printHistory.log("print", { status: "failed", error: e.message });
+                console.error(e);
+                Utils.toast("打印生成失败: " + e.message, "error");
+                if (historyEntry) {
+                  await App.printHistory.settle(historyEntry.id, "failed", { error: e.message });
+                } else {
+                  await App.printHistory.log("print", { status: "failed", error: e.message });
+                }
               }
             } finally {
               // 失败或异常时丢弃未提交的内容采集缓冲
               App.printHistory.endCapture(null);
+              this._finishOutputTask(task, status);
               App.ui.hideLoading();
             }
           },
 
           exportPDF: async function () {
+            const task = this._beginOutputTask("pdf");
+            if (!task) return this._notifyBusyOutput();
+            let status = "failed";
+            const cancelOptions = { cancellable: true, onCancel: () => this.requestCancelOutput() };
             try {
               const usedFonts = new Set();
               usedFonts.add("SourceHanSerifCN-Bold");
@@ -15917,11 +16049,11 @@
                 }
               });
               if (App.fontManager.availableFonts.length === 0) {
-                App.ui.showLoading("首次导出需加载系统字体...");
+                App.ui.showLoading("首次导出需加载系统字体...", cancelOptions);
                 await App.fontManager.queryLocalFonts();
               }
 
-              App.ui.showLoading("正在准备 PDF...");
+              App.ui.showLoading("正在准备 PDF...", cancelOptions);
               const { w, h } = App.state.currentPaper;
               const orientation = w > h ? "l" : "p";
               const pdf = new window.jspdf.jsPDF({
@@ -15931,7 +16063,7 @@
                 compress: true,
               });
               try {
-                App.ui.showLoading("正在渲染 PDF..");
+                App.ui.showLoading("正在渲染 PDF...", cancelOptions);
                 await App.fontManager.applyToJsPDF(pdf, Array.from(usedFonts));
               } catch (fontErr) {
                 console.warn("字体应用到 PDF 失败:", fontErr);
@@ -15943,7 +16075,6 @@
               App.printHistory.startCapture();
               await this._renderExportPages(async (i) => {
                 pageCount++;
-                App.ui.showLoading(`正在生成第 ${i + 1} 页...`);
                 const vC = await this._getExportCanvas();
                 const svg = this._pageSVG(vC);
                 vC.dispose();
@@ -15954,7 +16085,7 @@
                   width: w,
                   height: h,
                 });
-              });
+              }, { task, label: "正在导出 PDF" });
 
               App.ui.showLoading("正在保存 PDF...");
               const fileName = `${typeLabel}_${Date.now()}.pdf`;
@@ -15962,15 +16093,22 @@
               Utils.toast(`PDF 导出成功 (${pageCount} 页)`);
               const pdfEntry = await App.printHistory.log("pdf", { pages: Math.max(1, pageCount) });
               await App.printHistory.endCapture(pdfEntry && pdfEntry.id);
+              status = "completed";
             } catch (e) {
-              console.error(e);
-              Utils.toast("导出失败: " + e.message, "error");
-              App.printHistory.log("pdf", { status: "failed", error: e.message });
+              if (this._isOutputCancellation(e)) {
+                status = "cancelled";
+                Utils.toast("已取消导出，当前设计已保留");
+              } else {
+                console.error(e);
+                Utils.toast("导出失败: " + e.message, "error");
+                App.printHistory.log("pdf", { status: "failed", error: e.message });
+              }
             } finally {
               if (App.fontManager && typeof App.fontManager.clearCache === "function") {
                 App.fontManager.clearCache();
               }
               App.printHistory.endCapture(null);
+              this._finishOutputTask(task, status);
               App.ui.hideLoading();
             }
           },
@@ -15991,21 +16129,26 @@
           },
 
           exportPNG: async function () {
+            const task = this._beginOutputTask("png");
+            if (!task) return this._notifyBusyOutput();
             const scale = parseFloat(document.getElementById("pngScale")?.value) || 1;
             const transparent = document.getElementById("pngTransparent")?.checked !== false;
-            App.ui.showLoading("正在生成 PNG...");
+            App.ui.showLoading(`正在导出 PNG (${scale}x)...`, {
+              cancellable: true,
+              onCancel: () => this.requestCancelOutput(),
+            });
+            let status = "failed";
             try {
               const settings = App.paper.getSettings();
               const typeLabel = App.paper.defaults[settings.type]?.label || "设计稿";
               App.printHistory.startCapture();
-              const blobs = await this._renderExportPages(async (i, loopCount) => {
-                App.ui.showLoading(`正在生成第 ${i + 1} 页 PNG (${scale}x)...`);
+              const blobs = await this._renderExportPages(async () => {
                 const vC = await this._getExportCanvas({ transparent });
                 vC.setViewportTransform([1, 0, 0, 1, 0, 0]);
                 const canvasEl = vC.toCanvasElement(scale);
                 vC.dispose();
                 return await new Promise((resolve) => canvasEl.toBlob(resolve, "image/png"));
-              });
+              }, { task, label: `正在导出 PNG (${scale}x)` });
 
               App.ui.showLoading("正在保存 PNG...");
               blobs.forEach((blob, i) => {
@@ -16016,30 +16159,42 @@
               Utils.toast(`PNG 导出成功 (${blobs.length} 页)`);
               const pngEntry = await App.printHistory.log("png", { pages: Math.max(1, blobs.length), scale });
               await App.printHistory.endCapture(pngEntry && pngEntry.id);
+              status = "completed";
             } catch (e) {
-              console.error(e);
-              Utils.toast("导出失败: " + e.message, "error");
-              App.printHistory.log("png", { status: "failed", error: e.message });
+              if (this._isOutputCancellation(e)) {
+                status = "cancelled";
+                Utils.toast("已取消导出，当前设计已保留");
+              } else {
+                console.error(e);
+                Utils.toast("导出失败: " + e.message, "error");
+                App.printHistory.log("png", { status: "failed", error: e.message });
+              }
             } finally {
               App.printHistory.endCapture(null);
+              this._finishOutputTask(task, status);
               App.ui.hideLoading();
             }
           },
 
           exportSVG: async function () {
-            App.ui.showLoading("正在生成 SVG...");
+            const task = this._beginOutputTask("svg");
+            if (!task) return this._notifyBusyOutput();
+            App.ui.showLoading("正在导出 SVG...", {
+              cancellable: true,
+              onCancel: () => this.requestCancelOutput(),
+            });
+            let status = "failed";
             try {
               const settings = App.paper.getSettings();
               const typeLabel = App.paper.defaults[settings.type]?.label || "设计稿";
               const { w, h } = App.state.currentPaper;
               App.printHistory.startCapture();
-              const svgs = await this._renderExportPages(async (i) => {
-                App.ui.showLoading(`正在生成第 ${i + 1} 页 SVG...`);
+              const svgs = await this._renderExportPages(async () => {
                 const vC = await this._getExportCanvas();
                 const svg = '<?xml version="1.0" encoding="UTF-8" standalone="no"?>\n' + this._pageSVG(vC, { width: w + "mm", height: h + "mm" });
                 vC.dispose();
                 return svg;
-              });
+              }, { task, label: "正在导出 SVG" });
 
               App.ui.showLoading("正在保存 SVG...");
               svgs.forEach((svg, i) => {
@@ -16050,12 +16205,19 @@
               Utils.toast(`SVG 导出成功 (${svgs.length} 页)`);
               const svgEntry = await App.printHistory.log("svg", { pages: Math.max(1, svgs.length) });
               await App.printHistory.endCapture(svgEntry && svgEntry.id);
+              status = "completed";
             } catch (e) {
-              console.error(e);
-              Utils.toast("导出失败: " + e.message, "error");
-              App.printHistory.log("svg", { status: "failed", error: e.message });
+              if (this._isOutputCancellation(e)) {
+                status = "cancelled";
+                Utils.toast("已取消导出，当前设计已保留");
+              } else {
+                console.error(e);
+                Utils.toast("导出失败: " + e.message, "error");
+                App.printHistory.log("svg", { status: "failed", error: e.message });
+              }
             } finally {
               App.printHistory.endCapture(null);
+              this._finishOutputTask(task, status);
               App.ui.hideLoading();
             }
           },

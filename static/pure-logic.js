@@ -330,6 +330,28 @@
   }
 
   /**
+   * Build a truthful progress display from completed work units.
+   * A non-positive total is indeterminate (percent 0, empty text); never fabricates percentages.
+   * Input is never mutated.
+   */
+  function computeTaskProgress(done, total, unit) {
+    const rawTotal = Number(total);
+    const safeTotal = Number.isFinite(rawTotal) && rawTotal > 0 ? Math.trunc(rawTotal) : 0;
+    const rawDone = Number(done);
+    const safeDone = Number.isFinite(rawDone) && rawDone > 0 ? Math.trunc(rawDone) : 0;
+    const clamped = safeTotal ? Math.min(safeDone, safeTotal) : safeDone;
+    const percent = safeTotal ? Math.round((clamped / safeTotal) * 100) : 0;
+    const label = typeof unit === "string" && unit ? unit : "页";
+    return {
+      done: clamped,
+      total: safeTotal,
+      determinate: safeTotal > 0,
+      percent: percent,
+      text: safeTotal ? "已处理 " + clamped + " / " + safeTotal + " " + label : "",
+    };
+  }
+
+  /**
    * Comparison form used by history: treating empty prefixRaw/suffixRaw as equivalent to absence.
    * String input keeps the original fallback for invalid JSON; object input is never mutated.
    */
@@ -366,6 +388,7 @@
     collectProjectStructureIssues,
     computePaperPixelSize,
     computeScaledPixelSize,
+    computeTaskProgress,
     normalizeSnapshotForCompare,
   };
 });
