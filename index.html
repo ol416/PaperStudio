@@ -160,7 +160,7 @@
 
         <div class="flex gap-3 justify-end mt-6">
           <button onclick="App.ui.hideModal('pngExportModal')" class="px-4 py-2 rounded-lg border border-gray-300 text-slate-600 hover:bg-gray-50 text-sm transition">取消</button>
-          <button onclick="App.io.exportPNG()" class="px-4 py-2 rounded-lg bg-red-600 text-white hover:bg-red-700 text-sm font-bold shadow-md shadow-red-100 transition flex items-center gap-2">
+          <button id="exportPngConfirmBtn" onclick="App.io.exportPNG()" class="px-4 py-2 rounded-lg bg-red-600 text-white hover:bg-red-700 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-red-600 text-sm font-bold shadow-md shadow-red-100 transition flex items-center gap-2">
             <i class="ph ph-download-simple text-lg"></i> 导出 PNG
           </button>
         </div>
@@ -658,9 +658,11 @@
               </div>
             </div>
           </div>
-          <div id="draftSaveStatus" role="status" aria-live="polite" class="hidden items-center gap-1 rounded-md border border-red-200 bg-red-50 px-2 py-1 text-[11px] font-medium text-red-700" title="自动草稿未能写入浏览器，当前修改仍保留在画布中。请使用顶部“保存”导出项目文件。">
+          <div id="draftSaveStatus" role="status" aria-live="polite" class="hidden items-center gap-1 rounded-md border border-red-200 bg-red-50 px-2 py-1 text-[11px] font-medium text-red-700" title="自动草稿未能写入浏览器，当前修改仍保留在画布中。可重试保存或导出项目文件。">
             <i class="ph ph-warning-circle"></i>
             <span>草稿保存失败，请导出项目</span>
+            <button id="draftRetryBtn" type="button" onclick="App.draft.retrySave()" class="ml-1 rounded border border-red-200 bg-white px-1.5 py-0.5 font-bold text-red-700 hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50">重试保存</button>
+            <button id="draftSaveProjectBtn" type="button" onclick="App.io.saveProject()" class="rounded border border-red-200 bg-white px-1.5 py-0.5 font-bold text-red-700 hover:bg-red-100">保存项目</button>
           </div>
           <div class="relative dropdown history-dropdown">
             <button
@@ -901,7 +903,7 @@
           <i id="fsIcon" class="ph ph-corners-out text-lg"></i>
         </button>
         <div class="relative dropdown flex">
-          <button onclick="App.io.print()" class="flex items-center gap-1 px-3 py-1.5 rounded-l bg-white border border-red-200 text-red-600 hover:bg-red-50 shadow-sm transition" title="单击打印 (Ctrl+P)">
+          <button id="printBtn" onclick="App.io.print()" class="output-action flex items-center gap-1 px-3 py-1.5 rounded-l bg-white border border-red-200 text-red-600 hover:bg-red-50 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-white shadow-sm transition" title="单击打印 (Ctrl+P)">
             <i class="ph ph-printer text-lg"></i> 打印
           </button>
           <button
@@ -909,18 +911,18 @@
             commandfor="exportMenu"
             command="toggle-popover"
             aria-expanded="false"
-            class="flex items-center justify-center px-1.5 py-1.5 rounded-r bg-white border border-l-0 border-red-200 text-red-600 hover:bg-red-50 shadow-sm transition"
+            class="output-action flex items-center justify-center px-1.5 py-1.5 rounded-r bg-white border border-l-0 border-red-200 text-red-600 hover:bg-red-50 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-white shadow-sm transition"
             title="导出 PDF / PNG / SVG">
             <i class="ph ph-caret-down text-xs"></i>
           </button>
           <div id="exportMenu" popover="auto" class="dropdown-menu export-menu">
-            <button onclick="App.io.exportPDF()" class="w-full text-left px-3 py-2 hover:bg-red-50 flex items-center gap-2 text-slate-700 transition">
+            <button id="exportPdfBtn" onclick="App.io.exportPDF()" class="w-full text-left px-3 py-2 hover:bg-red-50 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent flex items-center gap-2 text-slate-700 transition">
               <i class="ph ph-file-pdf text-red-500 text-lg"></i> 导出 PDF
             </button>
-            <button onclick="App.ui.showModal('pngExportModal'); App.io.updatePngSizeHint()" class="w-full text-left px-3 py-2 hover:bg-red-50 flex items-center gap-2 text-slate-700 transition">
+            <button id="exportPngBtn" onclick="App.ui.showModal('pngExportModal'); App.io.updatePngSizeHint()" class="w-full text-left px-3 py-2 hover:bg-red-50 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent flex items-center gap-2 text-slate-700 transition">
               <i class="ph ph-file-png text-lg"></i> 导出 PNG…
             </button>
-            <button onclick="App.io.exportSVG()" class="w-full text-left px-3 py-2 hover:bg-red-50 flex items-center gap-2 text-slate-700 transition">
+            <button id="exportSvgBtn" onclick="App.io.exportSVG()" class="w-full text-left px-3 py-2 hover:bg-red-50 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent flex items-center gap-2 text-slate-700 transition">
               <i class="ph ph-file-svg text-lg"></i> 导出 SVG
             </button>
           </div>
@@ -1427,6 +1429,7 @@
           </div>
         </div>
         <div id="canvasToastContainer"></div>
+        <div id="persistentNoticeContainer" role="region" aria-live="polite" aria-label="操作状态与恢复"></div>
         <div id="serialCountQuick" class="hidden absolute bottom-24 left-1/2 -translate-x-1/2 z-20 items-center gap-2 bg-white shadow-lg rounded-full px-3 py-2 border border-slate-200" role="group" aria-label="序列号生成数量">
           <label for="serialCountQuickInput" class="text-xs font-medium text-slate-600 whitespace-nowrap">生成数量</label>
           <button type="button" onclick="App.ui.adjustSerialCount(-1)" class="w-6 h-6 rounded-full text-slate-600 hover:bg-slate-100 disabled:opacity-35" id="serialCountQuickMinus" aria-label="减少生成数量">−</button>
@@ -2636,16 +2639,16 @@
         </div>
       </div>
     </div>
-    <div id="loadingOverlay" class="hidden fixed inset-0 z-[60] bg-white/80 backdrop-blur-sm flex flex-col items-center justify-center">
+    <div id="loadingOverlay" class="hidden fixed inset-0 z-[60] bg-white/80 backdrop-blur-sm flex flex-col items-center justify-center" aria-busy="true">
       <div class="animate-spin rounded-full h-12 w-12 border-4 border-red-600 border-t-transparent"></div>
-      <p id="loadingText" class="mt-4 text-slate-600 font-medium animate-pulse">正在加载模板...</p>
+      <p id="loadingText" role="status" aria-live="polite" class="mt-4 text-slate-600 font-medium animate-pulse">正在加载模板...</p>
       <div id="loadingProgress" class="hidden mt-3 w-72 max-w-[80vw]">
         <div class="text-xs text-slate-500 mb-1"><span id="loadingProgressText"></span></div>
-        <div class="h-1.5 w-full rounded-full bg-slate-200 overflow-hidden">
+        <div class="h-1.5 w-full rounded-full bg-slate-200 overflow-hidden" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="loadingProgressTrack">
           <div id="loadingProgressBar" class="h-full w-0 bg-red-600" style="transition: width 120ms linear"></div>
         </div>
       </div>
-      <button id="loadingCancelBtn" type="button" class="hidden mt-4 px-4 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-bold text-slate-600 hover:bg-slate-100 transition">取消</button>
+      <button id="loadingCancelBtn" type="button" class="hidden mt-4 px-4 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-bold text-slate-600 hover:bg-slate-100 disabled:opacity-50 disabled:cursor-not-allowed transition">取消</button>
     </div>
     <script src="./static/pure-logic.js"></script>
     <script src="./static/app.js"></script>

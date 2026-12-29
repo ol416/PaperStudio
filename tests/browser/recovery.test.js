@@ -732,3 +732,170 @@ test('回滚恢复原始未保存标记：原为 false 时加载失败回滚后�
     assert.equal(r.hasUnsavedChanges, false);
   }, { suspendDraft: true });
 });
+
+test('草稿状态条提供重试保存入口：重试失败保留工作，成功后清理错误并落盘', async () => {
+  await withApp(async (page) => {
+    const failed = await page.evaluate(async () => {
+      await window.__psTest.ensureFonts();
+      window.__realIdbSet = idbKeyval.set;
+      window.__failDraftFlag = true;
+      idbKeyval.set = async (key, value) => {
+        if (key === App.draft.storageKey && window.__failDraftFlag) {
+          const error = new Error('模拟磁盘写入失败');
+          error.name = 'QuotaExceededError';
+          throw error;
+        }
+        return window.__realIdbSet.call(idbKeyval, key, value);
+      };
+      App.tools.addText();
+      let text = App.canvas.getActiveObject();
+      text.rawContent = '重试前文本';
+      text.set('text', '重试前文本');
+      App.history.saveState();
+      await App.draft.save();
+      clearTimeout(App.draft.timer);
+      App.draft.timer = null;
+      App.tools.addShape('rect');
+      text = App.canvas.getObjects().find((o) => o.type === 'i-text');
+      text.rawContent = '重试后最新修改';
+      text.set('text', '重试后最新修改');
+      App.history.saveState();
+      clearTimeout(App.draft.timer);
+      App.draft.timer = null;
+      const status = document.getElementById('draftSaveStatus');
+      const retryBtn = document.getElementById('draftRetryBtn');
+      const saveBtn = document.getElementById('draftSaveProjectBtn');
+      const beforeRetry = {
+        visible: !status.classList.contains('hidden'),
+        text: status.innerText,
+        retryText: retryBtn.innerText,
+        retryDisabled: retryBtn.disabled,
+        saveText: saveBtn.innerText,
+        saveOnclick: saveBtn.getAttribute('onclick'),
+        lastError: App.draft.lastError && App.draft.lastError.message,
+      };
+      const retryFail = await App.draft.retrySave();
+      const afterRetryFail = {
+        retryFail,
+        visible: !status.classList.contains('hidden'),
+        text: status.innerText,
+        retryDisabled: retryBtn.disabled,
+        lastError: App.draft.lastError && App.draft.lastError.message,
+        hasPending: App.draft.hasPending,
+        lastSavedAt: App.draft.lastSavedAt,
+        canvasTexts: App.canvas.getObjects().filter((o) => ['i-text', 'text', 'textbox'].includes(o.type)).map((o) => o.rawContent ?? o.text),
+        objectCount: window.__psTest.objects().length,
+        failureToasts: Array.from(document.querySelectorAll('#canvasToastContainer .toastify')).filter((el) => el.innerText.includes('自动保存草稿失败')).length,
+      };
+      window.__failDraftFlag = false;
+      return { beforeRetry, afterRetryFail };
+    });
+    assert.equal(failed.beforeRetry.visible, true);
+    assert.match(failed.beforeRetry.text, /自动草稿保存失败/);
+    assert.match(failed.beforeRetry.text, /当前修改尚未保存/);
+    assert.equal(failed.beforeRetry.retryText, '重试保存');
+    assert.equal(failed.beforeRetry.retryDisabled, false);
+    assert.equal(failed.beforeRetry.saveText, '保存项目');
+    assert.match(failed.beforeRetry.saveOnclick, /App\.io\.saveProject/);
+    assert.match(failed.beforeRetry.lastError, /模拟磁盘写入失败/);
+    assert.equal(failed.afterRetryFail.retryFail, false);
+    assert.equal(failed.afterRetryFail.visible, true);
+    assert.match(failed.afterRetryFail.text, /自动草稿保存失败/);
+    assert.equal(failed.afterRetryFail.retryDisabled, false);
+    assert.match(failed.afterRetryFail.lastError, /模拟磁盘写入失败/);
+    assert.equal(failed.afterRetryFail.hasPending, true);
+    assert.equal(failed.afterRetryFail.lastSavedAt, null);
+    assert.equal(failed.afterRetryFail.objectCount, 2);
+    assert.deepEqual(failed.afterRetryFail.canvasTexts, ['重试后最新修改']);
+    assert.equal(failed.afterRetryFail.failureToasts, 1, '重复失败不应堆积相同提示');
+
+    // 恢复存储后直接点击状态条上的“重试保存”，验证入口绑定和最终落盘。
+    await page.click('#draftRetryBtn');
+    await page.waitForFunction(() => {
+      const status = document.getElementById('draftSaveStatus');
+      return status.classList.contains('hidden') && App.draft.lastError === null && App.draft.lastSavedAt > 0;
+    });
+    const recovered = await page.evaluate(async () => {
+      const stored = await idbKeyval.get(App.draft.storageKey);
+      idbKeyval.set = window.__realIdbSet;
+      return {
+        hasPending: App.draft.hasPending,
+        lastError: App.draft.lastError,
+        statusHidden: document.getElementById('draftSaveStatus').classList.contains('hidden'),
+        statusLabel: document.querySelector('#draftSaveStatus > span').innerText,
+        storedCount: Array.isArray(stored) ? stored.length : -1,
+        storedText: stored?.[0]?.canvasData?.objects?.find((o) => o.type === 'i-text')?.rawContent,
+        storedHasShape: !!stored?.[0]?.canvasData?.objects?.some((o) => o.type === 'rect'),
+        toast: document.getElementById('canvasToastContainer').innerText,
+        canvasText: App.canvas.getObjects().find((o) => o.type === 'i-text')?.rawContent,
+      };
+    });
+    assert.equal(recovered.hasPending, false);
+    assert.equal(recovered.lastError, null);
+    assert.equal(recovered.statusHidden, true);
+    assert.equal(recovered.statusLabel, '');
+    assert.equal(recovered.storedCount, 1);
+    assert.equal(recovered.storedText, '重试后最新修改');
+    assert.equal(recovered.storedHasShape, true);
+    assert.match(recovered.toast, /草稿已重新保存/);
+    assert.equal(recovered.canvasText, '重试后最新修改');
+  });
+});
+
+test('绑定图片加载失败时指出文件名并可重新选择图片，恢复后清理提示', async () => {
+  await withApp(async (page) => {
+    const out = await page.evaluate(async () => {
+      await window.__psTest.ensureFonts();
+      const img = await window.__psTest.addImage('./static/rotate.png', { left: 100, top: 100 });
+      img.imgDirId = 'missing-directory';
+      img.dataBinding = { type: 'variable', sheet: 'Sheet1', field: '照片' };
+      const state = { fail: true };
+      App.dataSource.getImageBlob = async function () {
+        if (state.fail) throw new Error('模拟图片目录不可用');
+        return await (await fetch('./static/rotate.png')).blob();
+      };
+      await App.dataSource._updateImageAsync(img, 'missing-photo.png');
+      const notice = document.querySelector('[data-notice-key^="image:"]');
+      const before = {
+        noticeText: notice ? notice.innerText : '',
+        noticeAction: notice ? notice.querySelector('.notice-action-btn')?.innerText : '',
+        usesPlaceholder: typeof img.getSrc === 'function' && img.getSrc().startsWith('data:image/svg+xml'),
+        failKey: img.__imageNoticeKey || '',
+        canvasCount: window.__psTest.objects().length,
+      };
+      const input = document.getElementById('imgReplaceInput');
+      const originalClick = input.click.bind(input);
+      let clicks = 0;
+      input.click = () => { clicks++; };
+      if (notice) notice.querySelector('.notice-action-btn')?.click();
+      const afterAction = {
+        clicks,
+        selectedIsImage: App.canvas.getActiveObject() === img,
+        canvasCount: window.__psTest.objects().length,
+      };
+      input.click = originalClick;
+      state.fail = false;
+      await App.dataSource._updateImageAsync(img, 'missing-photo.png');
+      const afterRecovery = {
+        noticeExists: !!document.querySelector('[data-notice-key^="image:"]'),
+        usesBlob: typeof img.getSrc === 'function' && img.getSrc().startsWith('blob:'),
+        noticeKey: img.__imageNoticeKey,
+        canvasCount: window.__psTest.objects().length,
+      };
+      return { before, afterAction, afterRecovery };
+    });
+    assert.match(out.before.noticeText, /missing-photo\.png/);
+    assert.match(out.before.noticeText, /加载失败/);
+    assert.match(out.before.noticeText, /重新选择图片/);
+    assert.equal(out.before.noticeAction, '重新选择图片');
+    assert.equal(out.before.usesPlaceholder, true);
+    assert.match(out.before.failKey, /^image:/);
+    assert.ok(out.before.canvasCount >= 1);
+    assert.equal(out.afterAction.clicks, 1, '恢复按钮应打开图片选择入口');
+    assert.equal(out.afterAction.selectedIsImage, true, '恢复入口应选中对应图片');
+    assert.equal(out.afterAction.canvasCount, out.before.canvasCount);
+    assert.equal(out.afterRecovery.noticeExists, false, '图片恢复加载后应关闭错误提示');
+    assert.equal(out.afterRecovery.usesBlob, true);
+    assert.equal(out.afterRecovery.canvasCount, out.before.canvasCount);
+  }, { suspendDraft: true });
+});

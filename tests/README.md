@@ -30,8 +30,11 @@ node_modules/、.npm-cache/、tests/.artifacts/ 已在 .gitignore 中忽略。�
     npm run test:core
     npm run test:batch
 
-    # 本地恢复：草稿写入失败、损坏草稿、数据集缺失、加载回滚
+    # 本地恢复：草稿写入失败/重试、损坏草稿、图片失败提示、数据集缺失、加载回滚
     npm run test:recovery
+
+    # 交互：输出进度/取消/重试、快速切页、标签切换、加载互斥与状态同步
+    npm run test:interaction
 
     # 输出：PNG/SVG/PDF/打印的尺寸、页数、内容范围与状态恢复
     npm run test:output
@@ -51,13 +54,13 @@ node_modules/、.npm-cache/、tests/.artifacts/ 已在 .gitignore 中忽略。�
 
 脚本显式使用 --test-isolation=none，避免测试运行器再派生子 Node 进程；每个浏览器用例的可隔离性来自独立的 Playwright BrowserContext，不是共享页面或共享 IndexedDB。
 
-当前在 Chrome 159 + Windows 实测：`npm test` 共 60 项全部通过（35 项单元：13 项原有纯逻辑 + 12 项项目检查 + 10 项 `static/pure-logic.js` 单测；25 项浏览器回归：22 项 P1 + 3 项性能优化不变量；约 29 秒），`npm run check` 通过。在禁止派生浏览器的受限沙箱中，不启动浏览器的 `npm run check` 与 `npm run test:unit` 仍可独立运行。
+当前在 Chrome 159 + Windows 实测：`npm test` 共 78 项全部通过（40 项单元：原有 35 项 + 4 项交互状态/进度单测 + 1 项取消后恢复失败单测；38 项浏览器回归：25 项 P1/P2 + 11 项 P3 交互 + 2 项 P3 恢复入口；约 53 秒），`npm run check` 通过；`npm run test:performance` 的 100/1000/10000 行基线与固定 3 页导出均可完成。在禁止派生浏览器的受限沙箱中，不启动浏览器的 `npm run check` 与 `npm run test:unit` 仍可独立运行。
 
 ## 目录
 
 | 路径 | 用途 |
 | --- | --- |
-| static/pure-logic.js | 浏览器与 Node 共用的无依赖纯逻辑：`buildVirtualPageMap`/`resolveVirtualPage`、`mergeInstanceObjects`、`getProjectLoadError`/`collectProjectStructureIssues`、`computePaperPixelSize`/`computeScaledPixelSize`、`normalizeSnapshotForCompare` 等；不读 DOM/App、不修改输入。 |
+| static/pure-logic.js | 浏览器与 Node 共用的无依赖纯逻辑：`buildVirtualPageMap`/`resolveVirtualPage`、`mergeInstanceObjects`、`getProjectLoadError`/`collectProjectStructureIssues`、`computePaperPixelSize`/`computeScaledPixelSize`、`computeTaskProgress`、`normalizeSnapshotForCompare` 等；不读 DOM/App、不修改输入。 |
 | scripts/check-project.js | 只读开发检查：`static/app.js` 语法、模板清单 id/name/thumbnail/可选 url、资源存在性与相对路径、`templates/*.paper` 的 JSON/对象/batch/previewData 基础结构；结构规则委托 `static/pure-logic.js`；不重写模板。 |
 | tests/unit/pure-logic.test.js | 直接 `require` 共享纯逻辑，覆盖每个提取函数的正常/空/边界/旧格式兼容/不修改输入；实例覆盖和条码相关浏览器不变量另有测试。 |
 | tests/browser/performance-invariants.test.js | 覆盖统计缓存的新增/清除失效与模板隔离；绑定条码同配置去重及换行/配置/重载后重绘；实例协调缓存随数据重载、身份字段、虚拟份数与 reset 失效重建。 |
@@ -65,10 +68,12 @@ node_modules/、.npm-cache/、tests/.artifacts/ 已在 .gitignore 中忽略。�
 | tests/unit/project-check.test.js | 检查脚本的 node:test 覆盖：正常清单与空白纸模板、重复 id、缺失 id/name、缺失缩略图/.paper、JSON 损坏、合法旧项目、非法路径、语法错误、结构异常与 CLI 返回码。 |
 | tests/unit/core-logic.test.js | 用 VM 加载真实的 static/app.js 纯逻辑：单位换算、数据集校验/工作簿、实例解析、共享内容作用域、份数展开。 |
 | tests/unit/draft-data-recovery.test.js | 草稿写入失败/读取失败、恢复后落盘，以及缺失本地数据集的同步状态保留（不启动浏览器）。 |
-| tests/unit/recovery-export-logic.test.js | 预检占位/字体收集、历史备份恢复、活对象 ID 同步、导出页循环成功/失败/缺失数据源的状态恢复（桩对象）。 |
+| tests/unit/recovery-export-logic.test.js | 预检占位/字体收集、历史备份恢复、活对象 ID 同步、导出页循环成功/失败/缺失数据源的状态恢复，以及取消后的画布恢复失败不能被取消标记掩盖、恢复失败元数据 `outputRestoreFailed/restoreFailed` 与 `retryRestore` 重试入口（桩对象）。 |
+| tests/unit/interaction-state.test.js | `computeTaskProgress` 的实际完成量/边界/无虚假百分比；输出任务 `idle/running/cancelling/completed/failed/cancelled`、重复启动拦截、取消幂等、阶段切换不覆盖取消提示、提交阶段拒绝取消、失败文案阶段/页数，以及恢复失败时不得出现“当前设计已保留”的提示文案。 |
 | tests/browser/core.test.js | 真实浏览器 + Fabric + IndexedDB：项目保存/重开、旧项目兼容、坏文件保护、撤销/重做与新分支截断。 |
 | tests/browser/batch.test.js | CSV 字段绑定、切页刷新、每页独立修改与返回保留、模板/实例隔离、共享来源/引用隔离。 |
-| tests/browser/recovery.test.js | 草稿写入失败、草稿无法恢复、本地数据集缺失/重试/改绑、对象恢复中途失败/超时/字体的回滚与重试，以及数据源读取/内部渲染迟到时的生命周期隔离与未保存标记恢复。 |
+| tests/browser/recovery.test.js | 草稿写入失败与状态条重试入口（重试失败保留工作、成功后落盘并清理状态）、草稿无法恢复、绑定图片失败提示与重新选择图片、本地数据集缺失/重试/改绑、对象恢复中途失败/超时/字体的回滚与重试，以及数据源读取/内部渲染迟到时的生命周期隔离与未保存标记恢复。 |
+| tests/browser/interaction.test.js | 使用可控门控和测试替身覆盖 P3 交互：输出真实页数进度与取消恢复、运行中重复点击与失败重试当前画布、快速连续切页、连续标签设计/预览切换、项目加载期间重复打开被拒及失败后工具栏恢复/提示清理、数据源不可用禁用输出并说明原因、连续撤销/重做、打印生成取消及提交阶段关闭取消入口；另覆盖文件读取阶段 A/B 并发打开互斥（被拒文件不读取、不覆盖）、恢复画布阶段接受取消后不下载且任务为 `cancelled`、恢复画布失败的真实提示与“重试恢复画布”再次失败/成功清理提示并可继续导出。 |
 | tests/browser/output.test.js | 120×80 mm 横向混合设计、80×120 mm 纵向设计和 A4 标签排版，检查 PNG/SVG/PDF/打印输出及导出前后状态；直接比较画布截图与导出 PNG 的归一化像素并含错误背景负对照。 |
 | tests/fixtures/customers.csv | 3 行数据，含份数字段。 |
 | tests/fixtures/labels-5rows.csv | 5 行数据，验证 2×2 标签分两页。 |
@@ -112,11 +117,37 @@ node_modules/、.npm-cache/、tests/.artifacts/ 已在 .gitignore 中忽略。�
 - 输出中途失败：把 _getExportCanvas 第 2 次调用替换为抛错，PNG 不产生半批下载，加载遮罩和采集缓冲清理，原第 2 页、选中文本、缩放/视口恢复；撤掉故障后 SVG 3 页正常导出。
 - 直接视觉比较：将实际 DOM 中的 Fabric 画布下层截图与通过导出入口得到的 PNG 归一化到 300×200 后比较 RGBA。正确导出要求平均通道绝对误差小于 8/255、明显差异像素比例小于 18%、强差异像素小于 7%；把实时背景改成绿色后导出的负对照要求平均误差大于 30 且强差异像素大于 30%。实测正确样本 MAE≈3、错误背景 MAE≈85。产物保存为 tests/.artifacts/output/visual-live-canvas.png、visual-export.png、visual-negative-background.png。
 
+### P3-1 长时间操作反馈
+
+- 批量 SVG/PDF/PNG/打印通过 `App.ui.showLoading` 复用现有遮罩：确定总量时显示 `已处理 X / Y 页` 与 `aria-valuenow`，来自实际完成页数；准备/保存/数据加载阶段只显示当前状态，未知总量不显示虚假百分比。
+- 使用测试门控把 `captureCurrentCanvas` 或 `_getExportCanvas` 停在第二页：检查运行中进度文案、取消按钮可见、输出按钮禁用及原因；点击取消后状态进入 `cancelling`、文案变为“正在取消输出...”且取消按钮隐藏，释放门控后任务为 `cancelled`，只完成取消前页数，不产生任何下载。
+- 取消后恢复原数据页、活动实例、选中对象、缩放、viewportTransform、滚动位置和未保存标记；遮罩、进度、取消处理器、打印历史采集缓冲清理；随后仍可新增内容、保存和重新导出。
+- 失败时输出持久错误条包含失败阶段（如 `第 2 / 3 页`）与“当前设计已保留”，按钮“重试导出”读取当前画布（含失败后新增的内容）重新执行，成功后清理错误条；重复点击运行中的输出只得到提示且不额外生成页面。
+- 打印内容生成期间取消会移除临时 iframe、不调用 `window.print()` 并把历史记录结算为 `cancelled`；完成页面生成进入“正在准备打印...”后取消按钮隐藏且 `requestCancelOutput()` 返回 `false`，避免提交阶段出现“显示正在取消但实际仍打开打印”的假取消。
+- 页面生成结束后的“正在恢复画布...”阶段仍可取消：用门控暂停 `_restoreOutputViewState`，此时 `requestCancelOutput()` 返回 `true`、状态为 `cancelling`；释放门控让恢复完成后必须命中 `_outputCancelGuard()`，SVG 不产生下载、任务最终为 `cancelled`，数据页/选区/缩放/视口和编辑能力均恢复。
+
+### P3-2 错误提示与恢复入口
+
+- 草稿状态条明确“自动草稿保存失败，当前修改尚未保存”，提供“重试保存”和“保存项目”。`retrySave()` 使用当前画布：写入仍失败时保持错误、待保存标记和画布内容且相同错误只显示一条；恢复存储后点击按钮成功落盘并隐藏状态条。
+- 项目加载失败保留当前设计并显示持久恢复条“重新选择项目”，加载成功后清理；加载事务进行中再次打开被拒绝且不会隐藏第一次加载的遮罩；失败后输出/编辑按钮可用状态与历史栈一致。
+- 文件读取阶段并发：第一次 `loadProject(fileA)` 的 `file.text()` 被门控暂停、尚未进入 `loadProjectData()` 时，第二次 `loadProject(fileB)` 也必须被立即拒绝且不调用 B 的 `text()`、不隐藏第一个遮罩；释放 A 后显示文件 A，B 不会稍后覆盖。
+- 恢复画布失败：让 `_restoreOutputViewState` 连续失败两次，导出后检查任务 `restoreFailed=true`、无下载、提示包含失败阶段/模拟原因/“画布状态未能恢复”“当前画布可能不完整”，且不包含“当前设计已保留”；恢复条动作是“重试恢复画布”“重新选择项目”，`_lastOutputRetry=null`。第一次点击“重试恢复画布”仍失败时提示更新为“仍然失败”且保留入口；第二次成功后清理错误条、恢复原页/选区/缩放/滚动并提示“已恢复导出前的画布状态”，之后可重新导出 3 页 SVG。
+- 图片加载失败在占位图之外显示具体文件名/原因和“重新选择图片”，按钮选中对应图片并打开替换入口；图片恢复加载后自动关闭提示。既有的本地数据源不可用面板、草稿恢复失败、对象/字体预检回滚用例继续保留。
+- `Utils.toast` 仅在短时间内合并同类错误/警告，完成与普通信息照常显示；重要失败由 `App.ui.setNotice` 的持久错误条呈现，底层异常同时写入控制台。
+
+### P3-3 操作状态与交互一致性
+
+- 输出任务或项目加载期间禁用打印/导出/PNG 确认与编辑工具、锁定冲突快捷键，并在按钮 title 说明原因；数据源不可用时禁用全部批量输出并指向重新读取/重新关联；任务完成、失败、取消后统一恢复按钮、历史按钮、工具栏、属性面板、图层、数据导航和批量 UI。
+- 快速连续点击“下一页”时 `nav` 基于待完成目标累加，`renderPage` 串行并让旧请求跳过，最终画布、批量活动页和页码输入均指向最后选择的第三页；旧请求不会在最新请求后写入。
+- 连续切换标签设计/预览时以 `loadFromJSON` 门控制造异步重叠：切换期间第三次点击合并为最新预览目标，排队完成排版后最终为预览态、按钮显示“设计模式”、历史锁/批量渲染标志/临时画布写标志恢复；随后仍可继续切回设计态。
+- 快速连续撤销/重做通过 `_enqueueLoad` 串行：两次不等待的撤销最终落到更早快照，两次重做回到最新快照，按钮 disabled 状态与历史索引一致。
+- 项目加载互斥覆盖 `loadProject()` 的文件读取：在 `file.text()` 解析前就设置 `_projectLoading`/禁用输出与编辑工具，第二个文件 B 被拒绝且不会产生迟到写入；读取完成后复用 `_runProjectLoad()` 并恢复按钮与遮罩。
+
 ## 隔离与异常注入原则
 
 - 每个测试用 browser.newContext() 新建临时配置目录/存储分区，关闭 Context 即丢弃；不连接用户日常 Chrome，不读取或清空真实 IndexedDB。
 - 不修改 index.html 的运行方式；Fabric、SheetJS、jsPDF 等压缩依赖保持原样。
-- 故障均为用例内的测试替身：写入配额错误、坏草稿/坏项目、一次性抛错或延迟的 loadFromJSON、严格字体加载失败、_getExportCanvas 抛错、原生打印桩。
+- 故障均为用例内的测试替身：写入配额错误、坏草稿/坏项目、一次性抛错或延迟的 loadFromJSON、延迟的 `file.text()`、可控门控延迟 captureCurrentCanvas/endCapture/activatePage/_restoreOutputViewState、`_restoreOutputViewState` 连续失败、严格字体加载失败、_getExportCanvas 抛错、图片目录读取失败、原生打印计数桩。异步用例用 Promise 门控、测试替身和 `waitForFunction`/下载事件判断完成，不以固定等待时间断言成功。
 - 产物写在 tests/.artifacts/output/（已忽略），用于排查时查看下载的 PNG/SVG/PDF，可人工打开与页面预览对照。
 
 ## 已知边界与人工核对建议

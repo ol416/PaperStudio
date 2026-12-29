@@ -732,3 +732,121 @@
         -webkit-appearance: none;
         margin: 0;
       }
+
+      /* 持续性错误与恢复入口：与短暂 toast 分层，重要失败不自动消失 */
+      #persistentNoticeContainer {
+        position: absolute;
+        top: 50px;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 30;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 8px;
+        width: min(560px, calc(100% - 32px));
+        pointer-events: none;
+      }
+
+      .notice-card {
+        width: 100%;
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+        padding: 10px 12px;
+        border: 1px solid;
+        border-radius: 10px;
+        box-shadow: 0 10px 24px -12px rgba(15, 23, 42, 0.35);
+        background: #fff;
+        pointer-events: auto;
+        font-size: 12px;
+        line-height: 1.5;
+      }
+
+      .notice-card.notice-error {
+        border-color: #fecaca;
+        background: #fef2f2;
+        color: #991b1b;
+      }
+
+      .notice-card.notice-warning {
+        border-color: #fde68a;
+        background: #fffbeb;
+        color: #92400e;
+      }
+
+      .notice-card.notice-info {
+        border-color: #bfdbfe;
+        background: #eff6ff;
+        color: #1e40af;
+      }
+
+      .notice-card .notice-icon {
+        flex-shrink: 0;
+        margin-top: 1px;
+        font-size: 16px;
+      }
+
+      .notice-body {
+        flex: 1;
+        min-width: 0;
+      }
+
+      .notice-text {
+        margin: 0;
+        font-weight: 600;
+        word-break: break-word;
+      }
+
+      .notice-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: 8px;
+      }
+
+      .notice-action-btn {
+        padding: 3px 9px;
+        border-radius: 6px;
+        border: 1px solid currentColor;
+        background: rgba(255, 255, 255, 0.8);
+        font-size: 11px;
+        font-weight: 700;
+        transition: background-color 120ms ease;
+      }
+
+      .notice-action-btn:hover:not(:disabled) {
+        background: #fff;
+      }
+
+      .notice-action-btn.notice-action-primary {
+        background: #1e293b;
+        border-color: #1e293b;
+        color: #fff;
+      }
+
+      .notice-action-btn.notice-action-primary:hover:not(:disabled) {
+        background: #0f172a;
+      }
+
+      .notice-action-btn:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+
+      .notice-dismiss {
+        flex-shrink: 0;
+        width: 24px;
+        height: 24px;
+        margin: -3px -4px 0 0;
+        border-radius: 999px;
+        color: inherit;
+        opacity: 0.6;
+        font-size: 18px;
+        line-height: 1;
+      }
+
+      .notice-dismiss:hover {
+        opacity: 1;
+        background: rgba(15, 23, 42, 0.06);
+      }

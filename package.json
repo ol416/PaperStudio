@@ -12,6 +12,7 @@
     "test:core": "node --test --test-isolation=none tests/browser/core.test.js",
     "test:batch": "node --test --test-isolation=none tests/browser/batch.test.js",
     "test:recovery": "node --test --test-isolation=none tests/browser/recovery.test.js",
+    "test:interaction": "node --test --test-isolation=none tests/browser/interaction.test.js",
     "test:output": "node --test --test-isolation=none tests/browser/output.test.js",
     "test:performance": "node tests/performance/run.js"
   },

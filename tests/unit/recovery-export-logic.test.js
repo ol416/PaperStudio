@@ -161,3 +161,53 @@ test('导出页循环按数据页渲染，结束后恢复原页、选区、缩�
     globalThis.document = previousDocument;
   }
 });
+
+test('取消后的画布恢复失败必须按失败抛出，不能被取消标记掩盖', async () => {
+  const previousDocument = globalThis.document;
+  const originalConsoleError = console.error;
+  const loggedErrors = [];
+  console.error = (...args) => loggedErrors.push(args);
+  const h = exportHarness();
+  globalThis.document = { getElementById: (id) => (id === 'scrollContainer' ? h.container : null) };
+  try {
+    const task = h.App.io._beginOutputTask('svg');
+    let release;
+    let startedResolve;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const started = new Promise((resolve) => { startedResolve = resolve; });
+    const promise = h.App.io._renderExportPages(async () => {
+      startedResolve();
+      await gate;
+      return 'late-page';
+    }, { task, label: '正在导出 SVG' });
+    await started;
+    assert.equal(h.App.io.requestCancelOutput(), true);
+    const originalRestore = h.App.io._restoreOutputViewState;
+    h.App.io._restoreOutputViewState = async () => {
+      throw new Error('模拟恢复失败');
+    };
+    release();
+    let rejection = null;
+    await assert.rejects(() => promise, (error) => {
+      rejection = error;
+      return true;
+    });
+    assert.equal(h.App.io._isOutputCancellation(rejection), false, '恢复失败不能继续标记为已取消');
+    assert.equal(rejection.outputRestoreFailed, true, '必须标记恢复失败，供提示文案区分影响');
+    assert.equal(typeof rejection.retryRestore, 'function', '恢复失败应携带可重试的恢复入口');
+    assert.equal(task.restoreFailed, true);
+    assert.match(rejection.message, /取消输出后恢复画布状态失败/);
+    assert.match(rejection.message, /模拟恢复失败/);
+    h.App.io._restoreOutputViewState = originalRestore;
+    await rejection.retryRestore();
+    assert.equal(h.App.state.currentDataIndex, 1, '重试恢复应再次执行输出前的画布状态恢复');
+    assert.equal(h.App.canvas.getActiveObject().id, 'txt-1');
+    assert.equal(h.App.state.zoom, 0.75);
+    h.App.io._finishOutputTask(task, 'failed');
+    assert.equal(h.App.io.getOutputTaskState().status, 'failed');
+    assert.ok(loggedErrors.some((args) => args.some((part) => /恢复导出前的画布状态失败/.test(String(part)))), '技术详情仍应记录到控制台');
+  } finally {
+    console.error = originalConsoleError;
+    globalThis.document = previousDocument;
+  }
+});
